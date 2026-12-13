@@ -1,0 +1,34 @@
+{
+  "items": [
+    {
+      "note_card": {
+        "note_id": "note-wan",
+        "title": "租房甲醛",
+        "desc": "检测仪多少钱",
+        "type": "normal",
+        "time": 1700000000000,
+        "user": { "user_id": "user-1", "nickname": "小红" },
+        "interact_info": {
+          "liked_count": "1.2万",
+          "collected_count": "30",
+          "comment_count": "8",
+          "share_count": "1"
+        },
+        "xsec_token": "token-wan"
+      }
+    },
+    {
+      "model_type": "note",
+      "note_card": { "title": "没有编号" }
+    },
+    {
+      "note_card": {
+        "note_id": "note-nolike",
+        "display_title": "没有点赞字段",
+        "type": "video",
+        "user": { "user_id": "user-2", "nickname": "匿名" },
+        "xsec_token": "token-nolike"
+      }
+    }
+  ]
+}

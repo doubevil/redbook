@@ -21,7 +21,8 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc && chmod +x dist/cli.js",
+    "build": "tsc && chmod +x dist/cli.js && mkdir -p dist/opc/db && cp src/opc/db/schema.sql dist/opc/db/schema.sql",
+    "test": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/opc/migrate.test.js dist-test/test/opc/export.test.js dist-test/test/opc/map-note.test.js dist-test/test/opc/map-comment.test.js dist-test/test/opc/collector.test.js dist-test/test/opc/rules.test.js dist-test/test/opc/extract.test.js dist-test/test/opc/provider-http.test.js",
     "dev": "tsc --watch",
     "prepublishOnly": "npm run build",
     "postinstall": "node scripts/postinstall.js",
@@ -52,11 +53,12 @@
   "dependencies": {
     "@steipete/sweet-cookie": "^0.1.0",
     "commander": "^13.1.0",
-    "kleur": "^4.1.5"
+    "kleur": "^4.1.5",
+    "mysql2": "^3.26.6"
   },
   "peerDependencies": {
-    "puppeteer-core": ">=21.0.0",
-    "marked": ">=9.0.0"
+    "marked": ">=9.0.0",
+    "puppeteer-core": ">=21.0.0"
   },
   "peerDependenciesMeta": {
     "puppeteer-core": {
@@ -68,8 +70,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "puppeteer-core": "^24.0.0",
     "marked": "^15.0.0",
+    "puppeteer-core": "^24.0.0",
     "typescript": "^5.7.0"
   }
 }

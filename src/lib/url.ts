@@ -1,3 +1,28 @@
+export function parseNoteUrl(url: string): {
+  noteId: string;
+  xsecToken: string | null;
+} {
+  // Handle full URLs like https://www.xiaohongshu.com/explore/abc123?xsec_token=xxx
+  // or https://www.xiaohongshu.com/discovery/item/abc123
+  // or just a note ID
+  let noteId: string;
+  let xsecToken: string | null = null;
+
+  if (url.includes("xiaohongshu.com")) {
+    const urlObj = new URL(url);
+    const pathParts = urlObj.pathname.split("/").filter(Boolean);
+    noteId = pathParts[pathParts.length - 1];
+    xsecToken = urlObj.searchParams.get("xsec_token");
+  } else if (url.includes("xhslink.com")) {
+    // Short link — just use it as-is, would need redirect following
+    noteId = url;
+  } else {
+    noteId = url;
+  }
+
+  return { noteId, xsecToken };
+}
+
 /**
  * Build a shareable web URL for an XHS note.
  *

@@ -59,7 +59,8 @@ import {
 } from "./lib/reply-strategy.js";
 import { extractTemplate, formatTemplate } from "./lib/template.js";
 import { buildHealthReport, type NoteDiagnostics } from "./lib/health.js";
-import { buildWebUrl, enrichWithWebUrl } from "./lib/url.js";
+import { buildWebUrl, enrichWithWebUrl, parseNoteUrl } from "./lib/url.js";
+import { registerOpcCommands } from "./opc/register.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf-8"));
@@ -1892,31 +1893,6 @@ function parseBoardUrl(url: string): string {
   return url; // assume raw board ID
 }
 
-function parseNoteUrl(url: string): {
-  noteId: string;
-  xsecToken: string | null;
-} {
-  // Handle full URLs like https://www.xiaohongshu.com/explore/abc123?xsec_token=xxx
-  // or https://www.xiaohongshu.com/discovery/item/abc123
-  // or just a note ID
-  let noteId: string;
-  let xsecToken: string | null = null;
-
-  if (url.includes("xiaohongshu.com")) {
-    const urlObj = new URL(url);
-    const pathParts = urlObj.pathname.split("/").filter(Boolean);
-    noteId = pathParts[pathParts.length - 1];
-    xsecToken = urlObj.searchParams.get("xsec_token");
-  } else if (url.includes("xhslink.com")) {
-    // Short link — just use it as-is, would need redirect following
-    noteId = url;
-  } else {
-    noteId = url;
-  }
-
-  return { noteId, xsecToken };
-}
-
 function parseUserProfileArg(
   input: string,
   opts: { xsecToken?: string; xsecSource?: string } = {}
@@ -2220,5 +2196,7 @@ function round2(value: number): number {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+registerOpcCommands(program, { getClient });
 
 program.parse();

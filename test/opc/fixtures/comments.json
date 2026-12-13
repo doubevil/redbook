@@ -1,0 +1,19 @@
+{
+  "comments": [
+    {
+      "id": "c-wan",
+      "content": "这个检测仪多少钱",
+      "like_count": "1.2万",
+      "create_time": 1700000000000,
+      "user_info": { "user_id": "u-ask", "nickname": "问价的人" }
+    },
+    {
+      "comment_id": "c-plain",
+      "content": "同问",
+      "createTime": "2024-01-02T03:04:05.000Z",
+      "user_info": { "user_id": "u-2", "nickname": "路人" }
+    }
+  ],
+  "has_more": false,
+  "cursor": ""
+}

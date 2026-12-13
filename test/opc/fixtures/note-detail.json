@@ -1,0 +1,15 @@
+{
+  "note_id": "note-detail-1",
+  "title": "租房甲醛",
+  "desc": "入住前测了甲醛，数值超标。",
+  "type": "normal",
+  "time": "昨天",
+  "user": { "userId": "user-1", "nickName": "小红" },
+  "interact_info": {
+    "liked_count": "1.2万",
+    "collected_count": "30",
+    "comment_count": "8",
+    "share_count": "2"
+  },
+  "xsec_token": "token-detail"
+}
