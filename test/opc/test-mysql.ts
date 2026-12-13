@@ -53,8 +53,8 @@ function isDefaultLogin(): boolean {
   const host = process.env.OPC_MYSQL_HOST || "127.0.0.1";
   const port = process.env.OPC_MYSQL_PORT || "3306";
   const user = process.env.OPC_MYSQL_USER || "root";
-  const password = process.env.OPC_MYSQL_PASSWORD ?? "123QwE123";
-  return (host === "127.0.0.1" || host === "localhost") && port === "3306" && user === "root" && password === "";
+  const password = process.env.OPC_MYSQL_PASSWORD ?? "";
+  return (host === "127.0.0.1" || host === "localhost") && port === "3306" && user === "root" && password === "123QwE123";
 }
 
 function findMysqld(): string | null {

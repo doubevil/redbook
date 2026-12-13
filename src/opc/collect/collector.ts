@@ -19,6 +19,7 @@ import { extractComments, mapComment } from "./map-comment.js";
 import { extractSearchCards, mapNote, unwrapNoteDetail, type NoteDraft } from "./map-note.js";
 import { asRecord, isEmptyPayload } from "./parse.js";
 
+export type { TaskKind };
 export const DEFAULT_SEARCH_PAGES = 1;
 export const DEFAULT_MAX_NOTES = 15;
 export const DEFAULT_PACE_MS = 20_000;
@@ -64,6 +65,8 @@ export interface CollectDeps {
   sleep?: (ms: number) => Promise<void>;
   now?: () => string;
   log?: (line: string) => void;
+  /** Called after the batch and task rows exist, before the first platform request. */
+  onStarted?: (batchId: number, taskId: number) => void;
 }
 
 export interface CollectResult {
@@ -165,6 +168,7 @@ export async function runCollect(deps: CollectDeps, request: CollectRequest): Pr
       createdAt: startedAt,
     });
     run.taskId = taskId;
+    deps.onStarted?.(batchId, taskId);
 
     let searchFailed = false;
     const selected = await discover(run, request.kind, target, () => {
