@@ -134,6 +134,7 @@ describe("local server", { concurrency: 1 }, () => {
       const policy = home.headers.get("content-security-policy") ?? "";
       assert.match(policy, /default-src 'none'/);
       assert.match(policy, /form-action 'none'/);
+      assert.equal(home.headers.get("referrer-policy"), "same-origin");
       const homeHtml = await home.text();
       assert.match(homeHtml, /本机只读/);
       assert.match(homeHtml, /未知/);

@@ -1,10 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Connection } from "mysql2/promise";
-import { showDemand } from "../analysis/cluster.js";
-import { loadOpportunity } from "../analysis/opportunity.js";
+import { linkDemand, listIdenticalProblems, showDemand } from "../analysis/cluster.js";
+import { DEFAULT_ANALYZE_LIMIT, planAiExtract, runAiExtract } from "../analysis/extract.js";
+import { createOpportunity, loadOpportunity } from "../analysis/opportunity.js";
+import { createHttpProvider, readAiConfig } from "../analysis/provider.js";
 import { loadStats } from "../analysis/stats.js";
 import { runCollect, type CollectClient, type CollectDeps } from "../collect/collector.js";
+import { runRuleSignals } from "../db/analysis-repo.js";
 import { loadDemandTitle, loadNoteLabels, loadOpportunitySummaries, loadSearchBatch, loadSearchBatches } from "./read.js";
 import {
   renderDemandPage,
@@ -13,11 +16,14 @@ import {
   renderOpportunityList,
   renderOpportunityPage,
   renderOverview,
+  renderResearchPage,
   renderSearchDetail,
   renderSearchForm,
   renderSearchList,
+  type ResearchPlan,
 } from "./pages.js";
-import { checkSubmission, MAX_BODY_BYTES } from "./submit.js";
+import { parseResearch } from "./research.js";
+import { checkSubmission, readForm, MAX_BODY_BYTES } from "./submit.js";
 
 const HOST = "127.0.0.1";
 
@@ -83,10 +89,18 @@ async function handle(
 ): Promise<void> {
   const forms = runner != null;
   const pathname = pathnameOf(req.url ?? "/");
-  const nav = pathname?.startsWith("/searches") ? "searches" : "home";
+  const nav = pathname?.startsWith("/searches")
+    ? "searches"
+    : pathname === "/research" || pathname?.startsWith("/research/")
+      ? "research"
+      : "home";
   try {
     if (pathname == null) {
       send(res, 400, renderMessage("无法打开", "这个地址无法识别。", nav), req.method === "HEAD", forms);
+      return;
+    }
+    if (req.method === "POST" && pathname === "/research") {
+      await handleResearch(req, res, connect, token, originOf());
       return;
     }
     if (req.method === "POST" && pathname === "/searches") {
@@ -108,6 +122,16 @@ async function handle(
     }
     if (route.kind === "search-new") {
       send(res, 200, renderSearchForm(token), req.method === "HEAD", forms);
+      return;
+    }
+    if (route.kind === "research") {
+      const conn = await connect();
+      try {
+        const html = await renderResearch(conn, token, researchNotice(req.url ?? "/"), null);
+        send(res, 200, html, req.method === "HEAD", true);
+      } finally {
+        await conn.end();
+      }
       return;
     }
     const conn = await connect();
@@ -224,8 +248,188 @@ function collectDeps(
   };
 }
 
+async function handleResearch(
+  req: IncomingMessage,
+  res: ServerResponse,
+  connect: () => Promise<Connection>,
+  token: string,
+  origin: string
+): Promise<void> {
+  const fail = (status: number, message: string) => {
+    send(res, status, renderMessage(status === 403 ? "提交被拒绝" : "无法整理", message, "research"), false, true);
+  };
+  const body = await readBody(req, MAX_BODY_BYTES);
+  if (body == null) {
+    fail(400, "提交内容过长。");
+    return;
+  }
+  const opened = readForm({
+    contentType: headerValue(req.headers["content-type"]),
+    origin: headerValue(req.headers.origin),
+    expectedOrigin: origin,
+    body,
+    expectedToken: token,
+  });
+  if (!opened.ok) {
+    fail(opened.status, opened.message);
+    return;
+  }
+  const decision = parseResearch(opened.fields);
+  if (!decision.ok) {
+    fail(decision.status, decision.message);
+    return;
+  }
+  const conn = await connect();
+  try {
+    if (decision.action.kind === "signals") {
+      const result = await runRuleSignals(conn);
+      redirect(res, researchQuery({ done: "signals", inserted: result.inserted, skipped: result.skipped, rejected: result.rejected }));
+      return;
+    }
+    if (decision.action.kind === "analyze") {
+      let config: ReturnType<typeof readAiConfig>;
+      try {
+        config = readAiConfig();
+      } catch (err) {
+        fail(400, err instanceof Error ? err.message : "模型尚未配置。");
+        return;
+      }
+      const limit = decision.action.limit || DEFAULT_ANALYZE_LIMIT;
+      if (!decision.action.run) {
+        const plan = await planAiExtract(conn, {
+          noteIds: [],
+          limit,
+          model: config.model,
+          promptVersion: config.promptVersion,
+        });
+        const html = await renderResearch(conn, token, null, {
+          items: plan.items.length,
+          charCount: plan.charCount,
+          skipped: plan.skipped,
+          limit,
+        });
+        send(res, 200, html, false, true);
+        return;
+      }
+      const result = await runAiExtract(conn, createHttpProvider(config), {
+        noteIds: [],
+        limit,
+        promptVersion: config.promptVersion,
+      });
+      redirect(
+        res,
+        researchQuery({
+          done: "analyze",
+          inserted: result.inserted,
+          skipped: result.skipped,
+          rejected: result.rejected,
+          status: result.status,
+        })
+      );
+      return;
+    }
+    if (decision.action.kind === "link") {
+      const linked = await linkDemand(conn, decision.action);
+      redirect(res, `/demands/${linked.demandId}`);
+      return;
+    }
+    const id = await createOpportunity(conn, decision.action);
+    redirect(res, `/opportunities/${id}`);
+  } catch (err) {
+    if (!res.headersSent) fail(400, researchError(err));
+  } finally {
+    await conn.end();
+  }
+}
+
+async function renderResearch(
+  conn: Connection,
+  token: string,
+  notice: string | null,
+  plan: ResearchPlan | null
+): Promise<string> {
+  const report = await loadStats(conn);
+  return renderResearchPage({
+    token,
+    groups: await listIdenticalProblems(conn),
+    demands: report.demands,
+    ai: aiReady(),
+    notice,
+    plan,
+  });
+}
+
+function aiReady(): { ok: true; baseUrl: string; local: boolean } | { ok: false; message: string } {
+  try {
+    const config = readAiConfig();
+    return { ok: true, baseUrl: config.baseUrl, local: config.local };
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : "模型尚未配置。" };
+  }
+}
+
+function researchNotice(raw: string): string | null {
+  let params: URLSearchParams;
+  try {
+    params = new URL(raw, "http://127.0.0.1").searchParams;
+  } catch {
+    return null;
+  }
+  const done = params.get("done");
+  const inserted = countParam(params.get("inserted"));
+  const skipped = countParam(params.get("skipped"));
+  const rejected = countParam(params.get("rejected"));
+  if (inserted == null || skipped == null || rejected == null) return null;
+  if (done === "signals") return `规则抽取完成。新写入 ${inserted} 条，跳过 ${skipped} 条，拒绝 ${rejected} 条。`;
+  if (done === "analyze") {
+    const status = params.get("status");
+    const label = status === "succeeded" ? "完成" : status === "partial" ? "部分完成" : status === "failed" ? "失败" : null;
+    if (!label) return null;
+    return `模型抽取${label}。新写入 ${inserted} 条，跳过 ${skipped} 条，拒绝 ${rejected} 条。`;
+  }
+  return null;
+}
+
+function countParam(raw: string | null): number | null {
+  if (raw == null || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function researchQuery(args: {
+  done: "signals" | "analyze";
+  inserted: number;
+  skipped: number;
+  rejected: number;
+  status?: string;
+}): string {
+  const params = new URLSearchParams({
+    done: args.done,
+    inserted: String(args.inserted),
+    skipped: String(args.skipped),
+    rejected: String(args.rejected),
+  });
+  if (args.status) params.set("status", args.status);
+  return `/research?${params.toString()}`;
+}
+
+function researchError(err: unknown): string {
+  const message = err instanceof Error ? err.message : "";
+  if (message.includes("must not be empty")) return "请填写标题。";
+  if (message.includes("at least one")) return "请至少带上一条抽取。";
+  if (message.includes("was not found")) return "没有找到对应的抽取或需求。";
+  if (message.includes("is not open")) return "这条需求不是开放状态。";
+  if (message.includes("already linked")) return "这些抽取里有的已经连到需求上。";
+  return "这次整理没有完成。";
+}
+
+function redirect(res: ServerResponse, location: string): void {
+  send(res, 303, renderMessage("正在打开", "正在打开整理结果。", "research"), false, true, { location });
+}
+
 type Route =
   | { kind: "home" }
+  | { kind: "research" }
   | { kind: "opportunities" }
   | { kind: "opportunity"; id: number }
   | { kind: "demand"; id: number }
@@ -267,6 +471,7 @@ async function renderRoute(conn: Connection, route: Route, forms: boolean): Prom
 
 function matchRoute(pathname: string): Route | null {
   if (pathname === "/") return { kind: "home" };
+  if (pathname === "/research") return { kind: "research" };
   if (pathname === "/opportunities") return { kind: "opportunities" };
   if (pathname === "/searches") return { kind: "searches" };
   if (pathname === "/searches/new") return { kind: "search-new" };
@@ -381,7 +586,7 @@ function send(
     "cache-control": "no-store",
     "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; ${formAction}; frame-ancestors 'none'`,
     "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    "referrer-policy": "same-origin",
   });
   res.end(head ? undefined : body);
 }

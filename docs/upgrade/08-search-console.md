@@ -102,7 +102,7 @@ POST 同时满足下面四条才处理：
 - 隐藏字段里的令牌与进程启动时生成的令牌一致。比较用恒定时间。令牌不入库。
 - 响应头 `content-security-policy` 的 `form-action` 在有表单之后改为 `'self'`。阶段 8 保持 `form-action 'none'`。
 
-其它头不变：`cache-control: no-store`、`x-content-type-options: nosniff`、`referrer-policy: no-referrer`、`default-src 'none'`。
+其它头：`cache-control: no-store`、`x-content-type-options: nosniff`、`referrer-policy: same-origin`、`default-src 'none'`。`no-referrer` 会让浏览器把表单的 `Origin` 写成 `null`，来源校验会拒绝这次提交。
 
 ## 6. 模块
 

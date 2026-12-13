@@ -22,7 +22,7 @@
   ],
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js && mkdir -p dist/opc/db && cp src/opc/db/schema.sql dist/opc/db/schema.sql",
-    "test": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/opc/migrate.test.js dist-test/test/opc/export.test.js dist-test/test/opc/map-note.test.js dist-test/test/opc/map-comment.test.js dist-test/test/opc/collector.test.js dist-test/test/opc/rules.test.js dist-test/test/opc/extract.test.js dist-test/test/opc/provider-http.test.js dist-test/test/opc/demand.test.js dist-test/test/opc/stats.test.js dist-test/test/opc/opportunity.test.js dist-test/test/opc/ui.test.js dist-test/test/opc/submit.test.js",
+    "test": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/opc/migrate.test.js dist-test/test/opc/export.test.js dist-test/test/opc/map-note.test.js dist-test/test/opc/map-comment.test.js dist-test/test/opc/collector.test.js dist-test/test/opc/rules.test.js dist-test/test/opc/extract.test.js dist-test/test/opc/provider-http.test.js dist-test/test/opc/demand.test.js dist-test/test/opc/stats.test.js dist-test/test/opc/opportunity.test.js dist-test/test/opc/ui.test.js dist-test/test/opc/submit.test.js dist-test/test/opc/research-page.test.js",
     "dev": "tsc --watch",
     "prepublishOnly": "npm run build",
     "postinstall": "node scripts/postinstall.js",

@@ -13,6 +13,15 @@ after(() => {
 });
 
 describe("mysql config guards", () => {
+  test("requires a MySQL account and does not invent a password", () => {
+    assert.throws(() => readMysqlConfig({}), /OPC_MYSQL_USER is required/);
+    const config = readMysqlConfig({ OPC_MYSQL_USER: "opc" });
+    assert.equal(config.user, "opc");
+    assert.equal(config.password, "");
+    assert.equal(config.host, "127.0.0.1");
+    assert.equal(config.database, "opc_demand");
+  });
+
   test("rejects a remote host", () => {
     assert.throws(
       () => readMysqlConfig({ OPC_MYSQL_HOST: "203.0.113.10", OPC_MYSQL_USER: "opc" }),

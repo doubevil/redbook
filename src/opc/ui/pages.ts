@@ -1,6 +1,6 @@
 import type { IdenticalProblemGroup, DemandDetail } from "../analysis/cluster.js";
 import { DIMENSIONS, DIMENSION_LABELS, formatScoreSummary, type OpportunityView } from "../analysis/opportunity.js";
-import { heatText, type Heat, type KeywordStat, type NoteStat, type StatsReport } from "../analysis/stats.js";
+import { heatText, type DemandStat, type Heat, type KeywordStat, type NoteStat, type StatsReport } from "../analysis/stats.js";
 import type { SearchBatchDetail, SearchBatchSummary, SearchEventRow, SearchNoteRow } from "./read.js";
 
 export interface NoteLabel {
@@ -113,10 +113,50 @@ export function renderDemandPage(detail: DemandDetail, notes: readonly NoteLabel
 export function renderOpportunityList(items: readonly OpportunitySummary[]): string {
   const body = [
     "<h1>机会</h1>",
-    '<p class="lead">每个格子是该维度当前采用的分数。空表示未知，不按 0 分计算。</p>',
+    '<p class="lead">每个格子是该维度当前采用的分数。空表示未知，不按 0 分计算。还没有机会时，先到<a href="/research">整理</a>页从已入库的笔记建成。</p>',
     items.length === 0 ? empty() : items.map(opportunityCard).join("\n"),
   ].join("\n");
   return layout("机会", "opportunities", body);
+}
+
+export interface ResearchAiReady {
+  ok: true;
+  baseUrl: string;
+  local: boolean;
+}
+
+export interface ResearchPlan {
+  items: number;
+  charCount: number;
+  skipped: number;
+  limit: number;
+}
+
+export function renderResearchPage(input: {
+  token: string;
+  groups: readonly IdenticalProblemGroup[];
+  demands: readonly DemandStat[];
+  ai: ResearchAiReady | { ok: false; message: string };
+  notice: string | null;
+  plan: ResearchPlan | null;
+}): string {
+  const body = [
+    "<h1>整理</h1>",
+    '<p class="lead">把已经入库的笔记和评论收成需求，再建成机会。搜索仍在搜索页提交。</p>',
+    input.notice ? `<p class="summary average">${escapeHtml(input.notice)}</p>` : "",
+    "<h2>1. 规则抽取</h2>",
+    "<p>对已入库的正文运行离线规则，不调用模型。</p>",
+    workForm(input.token, "signals", '<button type="submit">运行规则</button>'),
+    "<h2>2. 模型抽取</h2>",
+    analyzeSection(input.token, input.ai, input.plan),
+    "<h2>3. 收成需求</h2>",
+    "<p>下面是问题句完全相同、还没有归并的抽取。模型建议不会自动写入。</p>",
+    input.groups.length === 0 ? empty() : input.groups.map((group) => linkForm(input.token, group)).join("\n"),
+    "<h2>4. 建成机会</h2>",
+    "<p>从一条开放需求建立机会。真实程度和付费意愿会带上客观初稿，其余维度留空。</p>",
+    input.demands.length === 0 ? empty() : input.demands.map((demand) => opportunityForm(input.token, demand)).join("\n"),
+  ].join("\n");
+  return layout("整理", "research", body, { local: "本机" });
 }
 
 export function renderOpportunityPage(view: OpportunityView, demandTitle: string | null): string {
@@ -503,10 +543,85 @@ function text(value: string | null | undefined): string {
   return escapeHtml(value);
 }
 
-type PageNav = "home" | "opportunities" | "searches";
+type PageNav = "home" | "opportunities" | "searches" | "research";
 
 function pageOptions(nav: PageNav): { local?: string } {
-  return nav === "searches" ? { local: "本机" } : {};
+  return nav === "searches" || nav === "research" ? { local: "本机" } : {};
+}
+
+function workForm(token: string, step: string, inner: string): string {
+  return [
+    '<form class="work" method="post" action="/research">',
+    `<input type="hidden" name="token" value="${escapeHtml(token)}">`,
+    `<input type="hidden" name="step" value="${escapeHtml(step)}">`,
+    inner,
+    "</form>",
+  ].join("\n");
+}
+
+function analyzeSection(
+  token: string,
+  ai: ResearchAiReady | { ok: false; message: string },
+  plan: ResearchPlan | null
+): string {
+  if (!ai.ok) return `<p>${escapeHtml(ai.message)}</p>`;
+  const where = ai.local ? "本机接口" : ai.baseUrl;
+  const planned = plan
+    ? `<p class="summary average">计划向 ${escapeHtml(where)} 发送 ${plan.items} 段文本（${plan.charCount} 字）。已跳过 ${plan.skipped} 条。尚未发送。</p>`
+    : `<p>将向 ${escapeHtml(where)} 发送尚未分析的评论。先查看计划，再开始分析。</p>`;
+  return [
+    planned,
+    workForm(
+      token,
+      "analyze",
+      [
+        '<label>条数 <input name="limit" inputmode="numeric" value="20"></label>',
+        '<p class="actions"><button type="submit" name="run" value="plan">查看计划</button> <button type="submit" name="run" value="yes">开始分析</button></p>',
+      ].join("\n")
+    ),
+  ].join("\n");
+}
+
+function linkForm(token: string, group: IdenticalProblemGroup): string {
+  const ids = group.extractionIds
+    .map((id) => `<input type="hidden" name="extraction" value="${id}">`)
+    .join("\n");
+  return [
+    '<article class="card static">',
+    `<p>${escapeHtml(group.problem)}</p>`,
+    `<p class="meta">抽取 ${group.extractionIds.join("、")}</p>`,
+    workForm(
+      token,
+      "link",
+      [
+        ids,
+        `<label>标题 <input name="title" required value="${escapeHtml(group.problem)}"></label>`,
+        '<label>陈述 <input name="statement"></label>',
+        '<label>领域 <input name="domain"></label>',
+        '<button type="submit">建成需求</button>',
+      ].join("\n")
+    ),
+    "</article>",
+  ].join("\n");
+}
+
+function opportunityForm(token: string, demand: DemandStat): string {
+  return [
+    '<article class="card static">',
+    `<p><a href="/demands/${demand.demandId}">${escapeHtml(demand.title)}</a></p>`,
+    `<p class="meta">评论证据 ${demand.commentEvidence}</p>`,
+    workForm(
+      token,
+      "opportunity",
+      [
+        `<input type="hidden" name="demand" value="${demand.demandId}">`,
+        `<label>机会标题 <input name="title" required value="${escapeHtml(demand.title)}"></label>`,
+        '<label>备注 <input name="summary"></label>',
+        '<button type="submit">建立机会</button>',
+      ].join("\n")
+    ),
+    "</article>",
+  ].join("\n");
 }
 
 function layout(title: string, nav: PageNav, body: string, options: { refresh?: boolean; local?: string } = {}): string {
@@ -528,6 +643,7 @@ ${refresh}
   <nav>
     <a href="/" ${nav === "home" ? 'aria-current="page"' : ""}>总览</a>
     <a href="/searches" ${nav === "searches" ? 'aria-current="page"' : ""}>搜索</a>
+    <a href="/research" ${nav === "research" ? 'aria-current="page"' : ""}>整理</a>
     <a href="/opportunities" ${nav === "opportunities" ? 'aria-current="page"' : ""}>机会</a>
   </nav>
   <span class="local">${escapeHtml(local)}</span>
@@ -728,9 +844,11 @@ blockquote { margin: 0; padding: 10px 14px; background: var(--card); border-left
 .mark.s1 { background: #a56b2f; }
 .mark.s2 { background: #2f6f4e; }
 .mark.s3 { background: var(--red); }
-form.search { display: grid; gap: 12px; max-width: 36rem; }
-form.search label { display: grid; gap: 4px; }
-form.search input:not([type="radio"]):not([type="checkbox"]) {
+form.search, form.work { display: grid; gap: 12px; max-width: 36rem; }
+form.work { margin-top: 10px; }
+form.search label, form.work label { display: grid; gap: 4px; }
+form.search input:not([type="radio"]):not([type="checkbox"]),
+form.work input:not([type="radio"]):not([type="checkbox"]) {
   font: inherit;
   padding: 8px 10px;
   border: 1px solid var(--line);
@@ -739,6 +857,7 @@ form.search input:not([type="radio"]):not([type="checkbox"]) {
 }
 fieldset.choices { border: 1px solid var(--line); border-radius: 8px; display: flex; flex-wrap: wrap; gap: 12px; }
 fieldset.choices label, form.search label.check { display: flex; gap: 6px; align-items: center; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
 button {
   font: 15px/1.2 ui-sans-serif, system-ui, sans-serif;
   background: var(--red);

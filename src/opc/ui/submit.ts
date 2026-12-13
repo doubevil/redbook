@@ -16,20 +16,30 @@ export type SubmitDecision =
   | { ok: true; request: CollectRequest }
   | { ok: false; status: 400 | 403; message: string };
 
-export function checkSubmission(input: {
+export interface FormEnvelope {
   contentType: string | undefined;
   origin: string | undefined;
   expectedOrigin: string;
   body: string;
   expectedToken: string;
-}): SubmitDecision {
+}
+
+export function readForm(
+  input: FormEnvelope
+): { ok: true; fields: URLSearchParams } | { ok: false; status: 400 | 403; message: string } {
   if (Buffer.byteLength(input.body) > MAX_BODY_BYTES) return reject(400, "提交内容过长。");
   const contentType = input.contentType?.split(";")[0]?.trim().toLowerCase() ?? "";
   if (contentType !== "application/x-www-form-urlencoded") return reject(400, "提交格式无法识别。");
   if (!input.origin || input.origin !== input.expectedOrigin) return reject(403, "这个提交来源不被接受。");
   const fields = new URLSearchParams(input.body);
   if (!tokensMatch(fields.get("token") ?? "", input.expectedToken)) return reject(403, "提交令牌不正确。");
-  return parseFields(fields);
+  return { ok: true, fields };
+}
+
+export function checkSubmission(input: FormEnvelope): SubmitDecision {
+  const opened = readForm(input);
+  if (!opened.ok) return opened;
+  return parseFields(opened.fields);
 }
 
 function parseFields(fields: URLSearchParams): SubmitDecision {
@@ -99,6 +109,6 @@ function tokensMatch(provided: string, expected: string): boolean {
   return timingSafeEqual(left, right);
 }
 
-function reject(status: 400 | 403, message: string): SubmitDecision {
+function reject(status: 400 | 403, message: string): { ok: false; status: 400 | 403; message: string } {
   return { ok: false, status, message };
 }
