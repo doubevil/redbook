@@ -54,6 +54,7 @@ export interface DemandStat {
   title: string;
   /** Distinct comment ids on human evidence that follows a merge to this open demand. */
   commentEvidence: number;
+  researchStatus?: string;
 }
 
 export interface StatsSummary extends SignalCounts {
@@ -74,6 +75,7 @@ interface DemandNode {
   title: string;
   status: string;
   mergedIntoId: number | null;
+  researchStatus: string;
 }
 
 interface Signal {
@@ -429,6 +431,7 @@ function demandStatsFor(
       demandId: demand.id,
       title: demand.title,
       commentEvidence: comments.get(demand.id)?.size ?? 0,
+      researchStatus: demand.researchStatus,
     }));
   const both = rows.filter((row) => (comments.get(row.demandId)?.size ?? 0) > 0 && author.get(row.demandId) === true).length;
   return { rows, both };
@@ -672,6 +675,7 @@ interface DemandSql extends RowDataPacket {
   title: string;
   status: string;
   merged_into_id: number | null;
+  research_status: string | null;
 }
 
 interface EvidenceSql extends RowDataPacket {
@@ -772,7 +776,9 @@ async function loadReviews(conn: Connection): Promise<Map<number, ReviewRow[]>> 
 }
 
 async function loadDemands(conn: Connection): Promise<Map<number, DemandNode>> {
-  const [rows] = await conn.query<DemandSql[]>(`SELECT id, title, status, merged_into_id FROM demands ORDER BY id`);
+  const [rows] = await conn.query<DemandSql[]>(
+    `SELECT id, title, status, merged_into_id, research_status FROM demands ORDER BY id`
+  );
   const demands = new Map<number, DemandNode>();
   for (const row of rows) {
     demands.set(asId(row.id), {
@@ -780,6 +786,7 @@ async function loadDemands(conn: Connection): Promise<Map<number, DemandNode>> {
       title: row.title,
       status: row.status,
       mergedIntoId: row.merged_into_id == null ? null : asId(row.merged_into_id),
+      researchStatus: row.research_status ?? "pending",
     });
   }
   return demands;

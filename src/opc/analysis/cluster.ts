@@ -1,7 +1,7 @@
 import type { Connection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import type { ModelProvider } from "./provider.js";
 
-export const CLUSTER_PROMPT_VERSION = "cluster-1";
+export const CLUSTER_PROMPT_VERSION = "cluster-2";
 export const CLUSTER_SCHEMA_NAME = "cluster_suggestion";
 
 const CLUSTER_STATUSES = new Set(["unconfirmed", "confirmed"]);
@@ -22,21 +22,41 @@ export interface ClusterCandidate {
   id: number;
   problem: string;
   quote: string | null;
+  targetUser?: string | null;
+  scenario?: string | null;
+  desiredOutcome?: string | null;
+  currentSolution?: string | null;
+  /** Filled by the research page when this extraction can open a search result. */
+  href?: string;
+  /** Note heading for that search result. Filled by the research page. */
+  sourceLabel?: string;
 }
 
 export interface IdenticalProblemGroup {
   /** Problem text after whitespace removal and fullwidth folding. */
   problem: string;
   extractionIds: number[];
+  /** Search-result links for the extractions in this group. Filled by the research page. */
+  sourceHrefs?: Array<{ href: string; label?: string }>;
 }
 
 export interface ClusterSuggestion {
   extractionIds: number[];
   statement: string | null;
+  recommendation?: "merge" | "separate";
+  targetUser?: string | null;
+  scenario?: string | null;
+  desiredOutcome?: string | null;
+  similarities?: string | null;
+  disagreements?: string | null;
+  reason?: string | null;
+  notMergeReason?: string | null;
+  confidence?: "low" | "medium" | "high";
 }
 
 export interface SuggestionParse {
   suggestions: ClusterSuggestion[];
+  separated: ClusterSuggestion[];
   rejected: number;
 }
 
@@ -65,6 +85,15 @@ export interface DemandDetail {
   domain: string | null;
   status: string;
   mergedIntoId: number | null;
+  targetUser: string | null;
+  scenario: string | null;
+  problem: string | null;
+  desiredOutcome: string | null;
+  currentSolution: string | null;
+  solutionGap: string | null;
+  researchStatus: string;
+  lastResearchedAt: string | null;
+  sourceCount: number;
   evidence: DemandEvidenceView[];
 }
 
@@ -132,18 +161,30 @@ export function formatIdenticalProblems(groups: readonly IdenticalProblemGroup[]
 export function clusterSystemPrompt(): string {
   return [
     `只根据给定抽取列表作答，并且只输出一个 JSON 对象（${CLUSTER_SCHEMA_NAME}）。`,
-    "把描述同一件事的抽取放进同一个 group。拿不准就不要放进任何 group。",
-    "extraction_ids 必须来自输入，而且至少两个。",
-    "statement 用一句话概括，无法概括时返回 null。",
+    "归并要同时看目标用户、使用场景、问题本质、期望结果和当前解决方式。",
+    "都提到工具、APP 或软件，不能单独作为归并理由。拿不准就不要放进任何 group。",
+    "groups 是建议归并。separations 是建议保持独立。extraction_ids 必须来自输入，而且至少两个。",
+    "statement 用一句话写出共同的问题本质，无法概括时返回 null。",
+    "reason 写建议归并的理由。not_merge_reason 写不建议归并的理由。similarities 和 disagreements 分别写相似和不一致。",
     "这只是建议。不要声称已经写入需求或证据。",
     "不要输出市场容量、收入预测或总分。",
-    '形状：{"groups":[{"extraction_ids":[1,2],"statement":null}]}。',
+    '形状：{"groups":[{"extraction_ids":[1,2],"statement":null,"target_user":null,"scenario":null,"desired_outcome":null,"similarities":null,"disagreements":null,"reason":null,"not_merge_reason":null,"confidence":null}],"separations":[]}。',
   ].join("\n");
 }
 
 export function clusterUserPrompt(candidates: readonly ClusterCandidate[]): string {
   return candidates
-    .map((item) => [`extraction_id: ${item.id}`, `problem: ${item.problem}`, `quote: ${item.quote ?? ""}`].join("\n"))
+    .map((item) =>
+      [
+        `extraction_id: ${item.id}`,
+        `problem: ${item.problem}`,
+        `quote: ${item.quote ?? ""}`,
+        `target_user: ${item.targetUser ?? ""}`,
+        `scenario: ${item.scenario ?? ""}`,
+        `desired_outcome: ${item.desiredOutcome ?? ""}`,
+        `current_solution: ${item.currentSolution ?? ""}`,
+      ].join("\n")
+    )
     .join("\n\n");
 }
 
@@ -168,8 +209,11 @@ export function formatDemandDetail(detail: DemandDetail): string {
     `demand ${detail.id} ${detail.status}`,
     `title: ${detail.title}`,
     `statement: ${detail.statement ?? ""}`,
+    `problem: ${detail.problem ?? ""}`,
+    `research_status: ${detail.researchStatus}`,
     `domain: ${detail.domain ?? ""}`,
     `merged_into: ${detail.mergedIntoId ?? ""}`,
+    `sources: ${detail.sourceCount}`,
   ];
   for (const item of detail.evidence) {
     lines.push(`extraction ${item.extractionId}`);
@@ -192,18 +236,43 @@ export function parseClusterSuggestion(raw: string, allowedIds: ReadonlySet<numb
   const suggestions: ClusterSuggestion[] = [];
   let rejected = 0;
   for (const group of obj.value.groups) {
-    const parsed = parseGroup(group, allowedIds);
+    const parsed = parseGroup(group, allowedIds, "merge");
     if (!parsed) {
       rejected += 1;
       continue;
     }
     suggestions.push(parsed);
   }
-  return { ok: true, value: { suggestions, rejected } };
+  const separated: ClusterSuggestion[] = [];
+  if (Object.prototype.hasOwnProperty.call(obj.value, "separations")) {
+    if (!Array.isArray(obj.value.separations)) return { ok: false, reason: "separations is not an array" };
+    for (const group of obj.value.separations) {
+      const parsed = parseGroup(group, allowedIds, "separate");
+      if (!parsed) {
+        rejected += 1;
+        continue;
+      }
+      separated.push(parsed);
+    }
+  }
+  return { ok: true, value: { suggestions, separated, rejected } };
+}
+
+export interface DemandBoard {
+  groups: IdenticalProblemGroup[];
+  singles: ClusterCandidate[];
 }
 
 export async function listIdenticalProblems(conn: Connection): Promise<IdenticalProblemGroup[]> {
   return groupIdenticalProblems(await loadClusterCandidates(conn));
+}
+
+/** Identical sentences can be linked. A single problem sentence is listed so the page can say why it is not linked yet. */
+export async function listDemandBoard(conn: Connection): Promise<DemandBoard> {
+  const candidates = await loadClusterCandidates(conn);
+  const groups = groupIdenticalProblems(candidates);
+  const grouped = new Set(groups.flatMap((group) => group.extractionIds));
+  return { groups, singles: candidates.filter((item) => !grouped.has(item.id)) };
 }
 
 export async function countClusterCandidates(conn: Connection): Promise<number> {
@@ -238,10 +307,11 @@ export async function suggestClusters(
       await finishClusterRun(conn, runId, "partial", 0, parsed.reason, now());
       return { runId, status: "partial", suggestions: [], sent: true, candidates: candidates.length };
     }
+    const stored = await persistClusterSuggestions(conn, runId, [...parsed.value.suggestions, ...parsed.value.separated], now());
     const status = parsed.value.rejected > 0 ? "partial" : "succeeded";
     const reason =
       parsed.value.rejected > 0 ? `rejected ${parsed.value.rejected} group(s) that did not cite input extraction ids` : null;
-    await finishClusterRun(conn, runId, status, parsed.value.suggestions.length, reason, now());
+    await finishClusterRun(conn, runId, status, stored, reason, now());
     return {
       runId,
       status,
@@ -323,11 +393,14 @@ export async function showDemand(conn: Connection, demandId: number): Promise<De
   const demands = await loadDemandNodes(conn);
   const demand = demands.get(demandId);
   if (!demand) throw new Error(`Demand ${demandId} was not found.`);
-  const evidence = await loadEvidence(conn);
+  const evidenceRows = await loadEvidence(conn);
   const quotes = await loadEffectiveQuotes(conn);
-  const included = evidence.filter((row) =>
+  const included = evidenceRows.filter((row) =>
     demand.status === "open" ? retainedId(row.demandId, demands) === demandId : row.demandId === demandId
   );
+  const evidence = dedupeEvidence(included, quotes);
+  const profile = await loadDemandProfile(conn, demand.id);
+  const sources = new Set(evidence.map((item) => (item.commentId ? `c:${item.commentId}` : `n:${item.noteId ?? ""}`)));
   return {
     id: demand.id,
     title: demand.title,
@@ -335,7 +408,60 @@ export async function showDemand(conn: Connection, demandId: number): Promise<De
     domain: demand.domain,
     status: demand.status,
     mergedIntoId: demand.mergedIntoId,
-    evidence: dedupeEvidence(included, quotes),
+    targetUser: profile.targetUser,
+    scenario: profile.scenario,
+    problem: profile.problem,
+    desiredOutcome: profile.desiredOutcome,
+    currentSolution: profile.currentSolution,
+    solutionGap: profile.solutionGap,
+    researchStatus: profile.researchStatus,
+    lastResearchedAt: profile.lastResearchedAt,
+    sourceCount: sources.size,
+    evidence,
+  };
+}
+
+async function loadDemandProfile(
+  conn: Connection,
+  demandId: number
+): Promise<{
+  targetUser: string | null;
+  scenario: string | null;
+  problem: string | null;
+  desiredOutcome: string | null;
+  currentSolution: string | null;
+  solutionGap: string | null;
+  researchStatus: string;
+  lastResearchedAt: string | null;
+}> {
+  const [rows] = await conn.query<
+    Array<
+      RowDataPacket & {
+        target_user: string | null;
+        scenario: string | null;
+        problem: string | null;
+        desired_outcome: string | null;
+        current_solution: string | null;
+        solution_gap: string | null;
+        research_status: string | null;
+        last_researched_at: string | null;
+      }
+    >
+  >(
+    `SELECT target_user, scenario, problem, desired_outcome, current_solution, solution_gap, research_status, last_researched_at
+     FROM demands WHERE id = ?`,
+    [demandId]
+  );
+  const row = rows[0];
+  return {
+    targetUser: row?.target_user ?? null,
+    scenario: row?.scenario ?? null,
+    problem: row?.problem ?? null,
+    desiredOutcome: row?.desired_outcome ?? null,
+    currentSolution: row?.current_solution ?? null,
+    solutionGap: row?.solution_gap ?? null,
+    researchStatus: row?.research_status ?? "pending",
+    lastResearchedAt: row?.last_researched_at ?? null,
   };
 }
 
@@ -454,15 +580,43 @@ interface EvidenceSqlRow extends RowDataPacket {
 async function loadClusterCandidates(conn: Connection): Promise<ClusterCandidate[]> {
   const extractions = await loadExtractionSnapshots(conn);
   const reviews = await loadReviews(conn);
+  const context = await loadExtractionContext(conn);
   const candidates: ClusterCandidate[] = [];
   for (const extraction of extractions) {
     const effective = effectiveExtraction(extraction, reviews.get(extraction.id) ?? []);
     if (!CLUSTER_STATUSES.has(effective.status)) continue;
     const problem = effective.problem?.trim() ?? "";
     if (!normalizeProblem(problem)) continue;
-    candidates.push({ id: extraction.id, problem, quote: effective.quote });
+    const extra = context.get(extraction.id);
+    candidates.push({
+      id: extraction.id,
+      problem,
+      quote: effective.quote,
+      targetUser: extra?.targetUser ?? null,
+      scenario: extra?.scenario ?? null,
+      desiredOutcome: extra?.desiredOutcome ?? null,
+      currentSolution: extra?.currentSolution ?? null,
+    });
   }
   return candidates;
+}
+
+async function loadExtractionContext(
+  conn: Connection
+): Promise<Map<number, { targetUser: string | null; scenario: string | null; desiredOutcome: string | null; currentSolution: string | null }>> {
+  const [rows] = await conn.query<Array<RowDataPacket & { id: number; persona: string | null; scene: string | null; desired_outcome: string | null; current_solution: string | null }>>(
+    `SELECT id, persona, scene, desired_outcome, current_solution FROM extractions`
+  );
+  const context = new Map<number, { targetUser: string | null; scenario: string | null; desiredOutcome: string | null; currentSolution: string | null }>();
+  for (const row of rows) {
+    context.set(row.id, {
+      targetUser: row.persona,
+      scenario: row.scene,
+      desiredOutcome: row.desired_outcome,
+      currentSolution: row.current_solution,
+    });
+  }
+  return context;
 }
 
 async function loadEffectiveQuotes(conn: Connection): Promise<Map<number, string | null>> {
@@ -639,7 +793,11 @@ async function withTransaction<T>(conn: Connection, fn: () => Promise<T>): Promi
   }
 }
 
-function parseGroup(value: unknown, allowedIds: ReadonlySet<number>): ClusterSuggestion | null {
+function parseGroup(
+  value: unknown,
+  allowedIds: ReadonlySet<number>,
+  fallback: "merge" | "separate"
+): ClusterSuggestion | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const group = value as Record<string, unknown>;
   if (!Array.isArray(group.extraction_ids) || group.extraction_ids.length < 2) return null;
@@ -649,12 +807,74 @@ function parseGroup(value: unknown, allowedIds: ReadonlySet<number>): ClusterSug
     if (id == null || !allowedIds.has(id) || extractionIds.includes(id)) return null;
     extractionIds.push(id);
   }
+  let statement: string | null;
   if (!Object.prototype.hasOwnProperty.call(group, "statement") || group.statement == null || group.statement === "") {
-    return { extractionIds, statement: null };
+    statement = null;
+  } else if (typeof group.statement !== "string") return null;
+  else statement = group.statement.trim() || null;
+  const suggestion: ClusterSuggestion = { extractionIds, statement };
+  const recommendation = group.recommendation ?? group.recommend;
+  if (recommendation === "merge" || recommendation === "separate") suggestion.recommendation = recommendation;
+  else if (fallback === "separate") suggestion.recommendation = "separate";
+  assignText(suggestion, "targetUser", group.target_user);
+  assignText(suggestion, "scenario", group.scenario);
+  assignText(suggestion, "desiredOutcome", group.desired_outcome);
+  assignText(suggestion, "similarities", group.similarities);
+  assignText(suggestion, "disagreements", group.disagreements);
+  assignText(suggestion, "reason", group.reason);
+  assignText(suggestion, "notMergeReason", group.not_merge_reason);
+  if (group.confidence === "low" || group.confidence === "medium" || group.confidence === "high") suggestion.confidence = group.confidence;
+  return suggestion;
+}
+
+function assignText(
+  suggestion: ClusterSuggestion,
+  key: "targetUser" | "scenario" | "desiredOutcome" | "similarities" | "disagreements" | "reason" | "notMergeReason",
+  value: unknown
+): void {
+  if (typeof value !== "string") return;
+  const trimmed = value.trim();
+  if (trimmed) suggestion[key] = trimmed;
+}
+
+async function persistClusterSuggestions(
+  conn: Connection,
+  runId: number,
+  suggestions: readonly ClusterSuggestion[],
+  stamped: string
+): Promise<number> {
+  let stored = 0;
+  for (const suggestion of suggestions) {
+    const [created] = await conn.query<ResultSetHeader>(
+      `INSERT INTO merge_suggestions (
+         run_id, recommendation, status, statement, target_user, scenario, desired_outcome,
+         similarities, disagreements, reason, not_merge_reason, confidence, accepted_demand_id, created_at, updated_at
+       ) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      [
+        runId,
+        suggestion.recommendation ?? "merge",
+        suggestion.statement,
+        suggestion.targetUser ?? null,
+        suggestion.scenario ?? null,
+        suggestion.desiredOutcome ?? null,
+        suggestion.similarities ?? null,
+        suggestion.disagreements ?? null,
+        suggestion.reason ?? null,
+        suggestion.notMergeReason ?? null,
+        suggestion.confidence ?? null,
+        stamped,
+        stamped,
+      ]
+    );
+    for (const extractionId of suggestion.extractionIds) {
+      await conn.query(
+        `INSERT INTO merge_suggestion_members (suggestion_id, extraction_id, created_at) VALUES (?, ?, ?)`,
+        [created.insertId, extractionId, stamped]
+      );
+    }
+    stored += 1;
   }
-  if (typeof group.statement !== "string") return null;
-  const statement = group.statement.trim();
-  return { extractionIds, statement: statement.length === 0 ? null : statement };
+  return stored;
 }
 
 function parseId(value: unknown): number | null {

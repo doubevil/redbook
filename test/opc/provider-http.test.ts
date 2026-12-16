@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, test } from "node:test";
 import { createHttpProvider, DEFAULT_PROMPT_VERSION, readAiConfig, type AiConfig } from "../../src/opc/analysis/provider.js";
 
-const AI_KEYS = ["OPC_AI_BASE_URL", "OPC_AI_MODEL", "OPC_AI_API_KEY", "OPC_AI_PROMPT_VERSION"] as const;
+const AI_KEYS = ["OPC_AI_BASE_URL", "OPC_AI_MODEL", "OPC_AI_API_KEY", "OPC_AI_PROMPT_VERSION", "OPC_AI_THINKING"] as const;
 const saved = new Map(AI_KEYS.map((key) => [key, process.env[key]]));
 
 afterEach(() => {
@@ -40,6 +40,7 @@ describe("ai config", () => {
     assert.equal(config.promptVersion, DEFAULT_PROMPT_VERSION);
     assert.equal(config.promptVersion, "extract-1");
     assert.equal(config.local, true);
+    assert.equal(config.thinking, null);
   });
 
   test("a remote URL is not described as local, and a prompt override is kept", () => {
@@ -52,6 +53,26 @@ describe("ai config", () => {
     );
     assert.equal(config.local, false);
     assert.equal(config.promptVersion, "extract-9");
+    assert.equal(config.thinking, null);
+  });
+
+  test("turns DeepSeek thinking off unless OPC_AI_THINKING asks for it", () => {
+    const disabled = readAiConfig(
+      envWithoutAi({ OPC_AI_BASE_URL: "https://api.deepseek.com", OPC_AI_MODEL: "deepseek-v4-pro" })
+    );
+    assert.equal(disabled.thinking, "disabled");
+    const enabled = readAiConfig(
+      envWithoutAi({
+        OPC_AI_BASE_URL: "https://api.deepseek.com",
+        OPC_AI_MODEL: "deepseek-v4-pro",
+        OPC_AI_THINKING: "enabled",
+      })
+    );
+    assert.equal(enabled.thinking, "enabled");
+    assert.throws(
+      () => readAiConfig(envWithoutAi({ OPC_AI_BASE_URL: "https://api.deepseek.com", OPC_AI_MODEL: "deepseek-v4-pro", OPC_AI_THINKING: "high" })),
+      /OPC_AI_THINKING/
+    );
   });
 
   test("refuses a non-http URL and a URL that embeds a password", () => {
@@ -104,6 +125,19 @@ describe("chat completions", { concurrency: 1 }, () => {
     } finally {
       await server.close();
     }
+  });
+
+  test("a DeepSeek request disables thinking", async () => {
+    let sent = "";
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      sent = String(init?.body ?? "");
+      return new Response(JSON.stringify({ choices: [{ message: { content: "{}" } }] }), { status: 200 });
+    };
+    const config = readAiConfig(
+      envWithoutAi({ OPC_AI_BASE_URL: "https://api.deepseek.com", OPC_AI_MODEL: "deepseek-v4-pro" })
+    );
+    await createHttpProvider(config, fetchImpl).completeJson({ system: "s", user: "u", schemaName: "demand_extraction" });
+    assert.equal(JSON.parse(sent).thinking.type, "disabled");
   });
 
   test("a base URL that already ends at chat completions is not doubled", async () => {
@@ -204,8 +238,8 @@ function envWithoutAi(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return { ...env, ...extra };
 }
 
-function configFor(baseUrl: string, model: string, apiKey: string | null): AiConfig {
-  return { baseUrl, model, apiKey, promptVersion: "extract-1", local: true };
+function configFor(baseUrl: string, model: string, apiKey: string | null, thinking: AiConfig["thinking"] = null): AiConfig {
+  return { baseUrl, model, apiKey, promptVersion: "extract-1", local: true, thinking };
 }
 
 async function listen(handler: (captured: Captured) => { status: number; raw: string }): Promise<{ origin: string; close: () => Promise<void> }> {

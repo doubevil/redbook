@@ -1,6 +1,8 @@
 import type { Connection } from "mysql2/promise";
-import { NeedVerifyError, XhsApiError } from "../../lib/client.js";
 import { buildWebUrl, parseNoteUrl } from "../../lib/url.js";
+import { classifyCollectStop } from "./collect-stop.js";
+import { collectNoteComments } from "./comments.js";
+import { COMMENT_HARD_CAP } from "./comment-policy.js";
 import {
   finishBatch,
   finishTask,
@@ -14,8 +16,7 @@ import {
   type EventStatus,
   type TaskKind,
 } from "../db/collect-repo.js";
-import { saveComment, saveDiscoveredNote, saveNoteDetail, touchNoteLastSeen, upsertAuthor } from "../db/content-repo.js";
-import { extractComments, mapComment } from "./map-comment.js";
+import { saveDiscoveredNote, saveNoteDetail, touchNoteLastSeen, upsertAuthor } from "../db/content-repo.js";
 import { extractSearchCards, mapNote, unwrapNoteDetail, type NoteDraft } from "./map-note.js";
 import { asRecord, isEmptyPayload } from "./parse.js";
 
@@ -26,6 +27,12 @@ export const DEFAULT_PACE_MS = 20_000;
 export const DEFAULT_COMMENT_PAGES = 1;
 export const DEFAULT_AUTHOR_NOTE_LIMIT = 10;
 export const SEARCH_PAGE_SIZE = 20;
+
+/** Bounds the search form will accept. Empty fields still use the collector defaults. */
+export const SAFE_PAGE_LIMIT = { min: 1, max: 3, value: DEFAULT_SEARCH_PAGES };
+export const SAFE_MAX_NOTES = { min: 1, max: 30, value: DEFAULT_MAX_NOTES };
+export const SAFE_PACE_MS = { min: 10_000, max: 120_000, value: DEFAULT_PACE_MS };
+export const SAFE_COMMENT_PAGES = { min: 1, max: 2, value: DEFAULT_COMMENT_PAGES };
 
 export interface CollectClient {
   platformId: string;
@@ -92,7 +99,7 @@ interface SelectedNote {
 
 interface StopInfo {
   reason: string;
-  eventStatus: "captcha" | "rate_limited";
+  eventStatus: "captcha" | "rate_limited" | "error";
   errorCode: string;
 }
 
@@ -231,7 +238,12 @@ function resolveLimits(request: CollectRequest): ResolvedLimits {
   assertInt("pageLimit", pageLimit, 1);
   assertInt("maxNotes", maxNotes, 1);
   assertInt("paceMs", paceMs, 0);
-  if (request.comments) assertInt("commentPages", commentPages, 1);
+  if (request.comments) {
+    assertInt("commentPages", commentPages, 1);
+    if (commentPages > COMMENT_HARD_CAP.maxPages) {
+      throw new Error(`commentPages must be an integer from 1 to ${COMMENT_HARD_CAP.maxPages}.`);
+    }
+  }
   return {
     pageLimit,
     maxNotes,
@@ -475,41 +487,40 @@ async function readNote(run: Run, note: SelectedNote): Promise<void> {
 }
 
 async function readComments(run: Run, note: SelectedNote): Promise<void> {
-  let cursor = "";
-  for (let page = 0; page < run.limits.commentPages; page++) {
-    if (run.stopped) return;
-    await pace(run);
-    let result: unknown;
-    try {
-      result = await run.client.getComments(note.draft.noteId, cursor, note.draft.xsecToken ?? "");
-    } catch (err) {
-      if (await stopRun(run, err, "list_comments", note.draft.noteId)) return;
-      run.errors += 1;
-      await event(run, "list_comments", "error", note.draft.noteId, messageOf(err));
-      return;
+  const result = await collectNoteComments(
+    {
+      client: run.client,
+      conn: run.conn,
+      now: run.now,
+      sleep: run.sleep,
+      log: run.log,
+      beforeRequest: () => pace(run),
+      shouldStop: () => run.stopped != null,
+      batchId: run.batchId,
+      taskId: run.taskId,
+      paceMs: run.limits.paceMs,
+    },
+    {
+      notePk: note.notePk,
+      noteId: note.draft.noteId,
+      xsecToken: note.draft.xsecToken ?? "",
+      mode: "basic",
+      reason: "basic_collection",
+      availableCount: note.draft.commentCount,
+      autoExtend: false,
+      label: true,
+      pageCap: run.limits.commentPages,
+      commentCap: Math.min(COMMENT_HARD_CAP.maxComments, Math.max(20, run.limits.commentPages * 30)),
     }
-    const comments = extractComments(result);
-    await event(run, "list_comments", comments.length === 0 ? "empty" : "ok", note.draft.noteId, null);
-    for (const item of comments) {
-      const mapped = mapComment(item);
-      if (!mapped.ok || mapped.draft.commentId.length > 64) {
-        run.errors += 1;
-        await event(run, "list_comments", "error", note.draft.noteId, "missing comment_id");
-        continue;
-      }
-      await saveComment(run.conn, {
-        platform: run.platform,
-        notePk: note.notePk,
-        draft: mapped.draft,
-        collectedAt: run.now(),
-      });
-    }
-    if (page + 1 >= run.limits.commentPages) break;
-    const root = asRecord(result);
-    const next = root && typeof root.cursor === "string" ? root.cursor : "";
-    if (!root?.has_more || !next || comments.length === 0) break;
-    cursor = next;
+  );
+  if (result.stop) {
+    run.stopped = {
+      reason: result.stop.reason,
+      eventStatus: result.stop.eventStatus,
+      errorCode: result.stop.errorCode,
+    };
   }
+  run.errors += result.errors;
 }
 
 async function pace(run: Run): Promise<void> {
@@ -534,13 +545,9 @@ function readStop(run: Run): StopInfo | null {
 }
 
 function classifyStop(err: unknown): StopInfo | null {
-  if (err instanceof NeedVerifyError) {
-    return { reason: err.message, eventStatus: "captcha", errorCode: "NeedVerifyError" };
-  }
-  if (err instanceof XhsApiError && String(err.code) === "300012") {
-    return { reason: err.message, eventStatus: "rate_limited", errorCode: "300012" };
-  }
-  return null;
+  const stop = classifyCollectStop(err);
+  if (!stop) return null;
+  return { reason: stop.reason, eventStatus: stop.eventStatus, errorCode: stop.errorCode };
 }
 
 async function event(

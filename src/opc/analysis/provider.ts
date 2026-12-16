@@ -21,6 +21,11 @@ export interface AiConfig {
   promptVersion: string;
   /** Loopback endpoint. The plan does not invent a price for these. */
   local: boolean;
+  /**
+   * DeepSeek thinks at high effort unless this is set.
+   * Extraction sends `disabled` for DeepSeek so a short JSON reply is not held for minutes.
+   */
+  thinking: "enabled" | "disabled" | null;
 }
 
 export function readAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
@@ -52,13 +57,25 @@ export function readAiConfig(env: NodeJS.ProcessEnv = process.env): AiConfig {
 
   const promptVersion = env.OPC_AI_PROMPT_VERSION?.trim() || DEFAULT_PROMPT_VERSION;
   const apiKey = env.OPC_AI_API_KEY?.trim() || null;
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   return {
     baseUrl: baseUrl.replace(/\/+$/, ""),
     model,
     apiKey,
     promptVersion,
-    local: LOCAL_HOSTS.has(url.hostname.replace(/^\[|\]$/g, "").toLowerCase()),
+    local: LOCAL_HOSTS.has(host),
+    thinking: readThinking(env, host),
   };
+}
+
+function readThinking(env: NodeJS.ProcessEnv, host: string): "enabled" | "disabled" | null {
+  const raw = env.OPC_AI_THINKING?.trim().toLowerCase() ?? "";
+  if (raw === "enabled" || raw === "disabled") return raw;
+  if (raw) {
+    throw new Error('OPC_AI_THINKING must be "enabled" or "disabled". No request was sent and the database was not changed.');
+  }
+  if (host === "api.deepseek.com" || host.endsWith(".deepseek.com")) return "disabled";
+  return null;
 }
 
 export function createHttpProvider(config: AiConfig, fetchImpl: typeof fetch = globalThis.fetch): ModelProvider {
@@ -69,7 +86,7 @@ export function createHttpProvider(config: AiConfig, fetchImpl: typeof fetch = g
       if (!input.schemaName.trim()) throw new Error("schemaName is required.");
       const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json" };
       if (config.apiKey) headers.authorization = `Bearer ${config.apiKey}`;
-      const body = JSON.stringify({
+      const payload: Record<string, unknown> = {
         model: config.model,
         temperature: 0,
         stream: false,
@@ -78,7 +95,9 @@ export function createHttpProvider(config: AiConfig, fetchImpl: typeof fetch = g
           { role: "user", content: input.user },
         ],
         response_format: { type: "json_object" },
-      });
+      };
+      if (config.thinking) payload.thinking = { type: config.thinking };
+      const body = JSON.stringify(payload);
 
       let response: Response;
       try {

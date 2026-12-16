@@ -80,6 +80,7 @@ export interface SearchEventRow {
 export interface SearchNoteRow {
   noteId: string;
   title: string | null;
+  body: string | null;
   webUrl: string | null;
   author: string | null;
   liked: number | null;
@@ -97,6 +98,78 @@ export interface SearchBatchDetail extends SearchBatchSummary {
   notes: SearchNoteRow[];
 }
 
+/** Fragment id for one note card on a search-result page. */
+export function searchResultAnchor(noteId: string): string {
+  return `note-${encodeURIComponent(noteId)}`;
+}
+
+/** Search-result card when the note was collected in a batch, otherwise the note page. */
+export function searchResultHref(batchId: number | null, noteId: string): string {
+  const id = encodeURIComponent(noteId);
+  return batchId == null ? `/notes/${id}` : `/searches/${batchId}#${searchResultAnchor(noteId)}`;
+}
+
+export interface SearchTargetIndex {
+  byNotePk: Map<number, string>;
+  byExtraction: Map<number, string>;
+  notes: Array<{ href: string; text: string }>;
+  comments: Array<{ href: string; text: string }>;
+}
+
+/** Where each stored note, comment, and extraction can be opened. */
+export async function loadSearchTargets(conn: Connection): Promise<SearchTargetIndex> {
+  const [notes] = await conn.query<NotePlaceSql[]>(
+    `SELECT n.id AS note_pk, n.note_id, n.title, n.body,
+            (SELECT m.batch_id FROM note_metrics m WHERE m.note_id = n.id ORDER BY m.batch_id DESC LIMIT 1) AS batch_id
+     FROM notes n`
+  );
+  const byNotePk = new Map<number, string>();
+  const noteTexts: SearchTargetIndex["notes"] = [];
+  for (const row of notes) {
+    const href = searchResultHref(row.batch_id == null ? null : asId(row.batch_id), row.note_id);
+    byNotePk.set(asId(row.note_pk), href);
+    noteTexts.push({ href, text: [row.title, row.body].filter((part) => part != null && part.length > 0).join("\n") });
+  }
+  const [comments] = await conn.query<CommentPlaceSql[]>(`SELECT note_id AS note_pk, content FROM comments`);
+  const commentTexts: SearchTargetIndex["comments"] = [];
+  for (const row of comments) {
+    const href = byNotePk.get(asId(row.note_pk));
+    if (href) commentTexts.push({ href, text: row.content ?? "" });
+  }
+  const [extractions] = await conn.query<ExtractionPlaceSql[]>(
+    `SELECT id, note_pk FROM extractions WHERE note_pk IS NOT NULL`
+  );
+  const byExtraction = new Map<number, string>();
+  for (const row of extractions) {
+    const href = byNotePk.get(asId(row.note_pk));
+    if (href) byExtraction.set(asId(row.id), href);
+  }
+  return { byNotePk, byExtraction, notes: noteTexts, comments: commentTexts };
+}
+
+/** Match a clipped rule quote back to the note or comment it came from. */
+export function matchSearchHref(kind: "note" | "comment", quote: string, index: SearchTargetIndex): string | null {
+  const prefix = flatText(quote).replace(/…$/, "");
+  if (prefix.length < 2) return null;
+  const pool = kind === "comment" ? index.comments : index.notes;
+  const hits = pool.filter((row) => flatText(row.text).includes(prefix));
+  hits.sort((left, right) => left.text.length - right.text.length);
+  return hits[0]?.href ?? null;
+}
+
+function flatText(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+/** First non-empty line, with internal whitespace folded. */
+export function leadingLine(value: string | null | undefined): string {
+  const line = (value ?? "")
+    .split(/\n/)
+    .map((part) => part.trim())
+    .find((part) => part.length > 0);
+  return line ? line.replace(/\s+/g, " ") : "";
+}
+
 export async function loadSearchBatches(conn: Connection): Promise<SearchBatchSummary[]> {
   const [rows] = await conn.query<BatchSql[]>(batchSql("ORDER BY b.id DESC"));
   return rows.map(summaryOf);
@@ -112,7 +185,7 @@ export async function loadSearchBatch(conn: Connection, id: number): Promise<Sea
     [id]
   );
   const [notes] = await conn.query<ResultSql[]>(
-    `SELECT n.note_id, n.title, n.web_url, a.nickname,
+    `SELECT n.note_id, n.title, n.body, n.web_url, a.nickname,
             m.liked_count, m.collected_count, m.comment_count, m.share_count
      FROM note_metrics m
      JOIN notes n ON n.id = m.note_id
@@ -137,6 +210,7 @@ export async function loadSearchBatch(conn: Connection, id: number): Promise<Sea
     notes: notes.map((note) => ({
       noteId: note.note_id,
       title: note.title,
+      body: note.body,
       webUrl: note.web_url,
       author: note.nickname,
       liked: asNullableInt(note.liked_count),
@@ -245,9 +319,28 @@ interface EventSql extends RowDataPacket {
   collected_at: string;
 }
 
+interface NotePlaceSql extends RowDataPacket {
+  note_pk: number;
+  note_id: string;
+  title: string | null;
+  body: string | null;
+  batch_id: number | null;
+}
+
+interface CommentPlaceSql extends RowDataPacket {
+  note_pk: number;
+  content: string | null;
+}
+
+interface ExtractionPlaceSql extends RowDataPacket {
+  id: number;
+  note_pk: number;
+}
+
 interface ResultSql extends RowDataPacket {
   note_id: string;
   title: string | null;
+  body: string | null;
   web_url: string | null;
   nickname: string | null;
   liked_count: number | null;

@@ -14,7 +14,7 @@
  */
 
 import { spawn, execFileSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, copyFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -215,6 +215,39 @@ async function launchChromeHeadless(
 // ─── Temp Profile Copy (for profile-lock workaround) ─────────────────────────
 
 /**
+ * Copy file bytes without macOS metadata.
+ * `fs.copyFile` uses copyfile(3) with COPYFILE_ALL, which returns EPERM when
+ * protected extended attributes such as com.apple.macl cannot be cloned.
+ * Chrome's Local State and Cookies files often carry those attributes.
+ */
+function copyFileData(src: string, dest: string): void {
+  writeFileSync(dest, readFileSync(src));
+}
+
+function isEperm(err: unknown): boolean {
+  return typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === "EPERM";
+}
+
+function hostAppName(): string {
+  const term = process.env.TERM_PROGRAM ?? "";
+  if (term === "vscode" || process.env.CURSOR_TRACE_ID || process.env.VSCODE_PID) return "Cursor";
+  if (term === "Apple_Terminal") return "终端";
+  if (term === "iTerm.app") return "iTerm";
+  return "运行这条命令的应用";
+}
+
+function chromeReadDeniedHint(): string {
+  const app = hostAppName();
+  return [
+    "macOS 不允许当前进程打开 Chrome 的配置目录。",
+    `这条命令在 ${app} 里运行，需要给 ${app} 打开「完全磁盘访问权限」。`,
+    `系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 启用 ${app}。`,
+    "打开后重新提交一次搜索。若仍然失败，停掉本命令后再运行一次。",
+    "也可以先完全退出 Chrome 再运行。Chrome 关闭后会由它自己读取配置，不再需要这次复制。",
+  ].join("\n");
+}
+
+/**
  * Copy essential Chrome profile files to a temp directory so we can launch
  * headless Chrome without conflicting with the running Chrome's profile lock.
  * Chrome can still decrypt App-Bound Encrypted cookies because the same
@@ -225,13 +258,14 @@ function copyProfileToTempDir(
   profile: string,
   log: CdpLogger
 ): string | null {
+  let tempBase: string | null = null;
   try {
-    const tempBase = mkdtempSync(join(tmpdir(), "redbook-cdp-"));
+    tempBase = mkdtempSync(join(tmpdir(), "redbook-cdp-"));
 
     // Copy Local State (contains os_crypt.encrypted_key for cookie decryption)
     const localState = join(userDataDir, "Local State");
     if (existsSync(localState)) {
-      copyFileSync(localState, join(tempBase, "Local State"));
+      copyFileData(localState, join(tempBase, "Local State"));
     }
 
     // Create profile directory in temp
@@ -241,9 +275,10 @@ function copyProfileToTempDir(
     // Helper: copy a file if it exists, ignore errors (e.g. locked files)
     const tryCopy = (src: string, dest: string) => {
       try {
-        if (existsSync(src)) copyFileSync(src, dest);
-      } catch {
-        // File may be locked; skip it
+        if (existsSync(src)) copyFileData(src, dest);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        log(`Skipped ${src}: ${message}`);
       }
     };
 
@@ -267,7 +302,19 @@ function copyProfileToTempDir(
     log("Copied Chrome profile to temp dir: " + tempBase);
     return tempBase;
   } catch (err) {
-    log("Failed to copy profile to temp dir: " + (err instanceof Error ? err.message : String(err)));
+    const message = err instanceof Error ? err.message : String(err);
+    log("Failed to copy profile to temp dir: " + message);
+    if (isEperm(err)) {
+      log("");
+      log(chromeReadDeniedHint());
+    }
+    if (tempBase) {
+      try {
+        rmSync(tempBase, { recursive: true, force: true });
+      } catch {
+        // The temp directory is only a failed copy.
+      }
+    }
     return null;
   }
 }

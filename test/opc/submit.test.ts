@@ -56,6 +56,29 @@ describe("search submission", () => {
     if (!empty.ok) assert.equal(empty.status, 400);
     if (!both.ok) assert.match(both.message, /一个搜索目标/);
     if (!pages.ok) assert.match(pages.message, /页数/);
+    const fast = checkSubmission({
+      ...base(),
+      body: form({ kind: "keyword_search", target: "甲醛", pace_ms: "0" }),
+    });
+    const wide = checkSubmission({
+      ...base(),
+      body: form({ kind: "keyword_search", target: "甲醛", pages: "4", max_notes: "15", pace_ms: "20000" }),
+    });
+    assert.equal(fast.ok, false);
+    assert.equal(wide.ok, false);
+    if (!fast.ok) assert.match(fast.message, /10000 到 120000/);
+    if (!wide.ok) assert.match(wide.message, /1 到 3/);
+    const steady = checkSubmission({
+      ...base(),
+      body: form({ kind: "keyword_search", target: "甲醛", pages: "1", max_notes: "15", pace_ms: "20000", comments: "on", comment_pages: "1" }),
+    });
+    assert.equal(steady.ok, true);
+    if (steady.ok) {
+      assert.equal(steady.request.pageLimit, 1);
+      assert.equal(steady.request.maxNotes, 15);
+      assert.equal(steady.request.paceMs, 20000);
+      assert.equal(steady.request.commentPages, 1);
+    }
   });
 
   test("a bad origin or token is rejected before the fields matter", () => {

@@ -1,7 +1,7 @@
 import type { Connection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 
 export type BatchStatus = "running" | "succeeded" | "partial" | "failed" | "stopped";
-export type TaskKind = "keyword_search" | "topic_name" | "note" | "author";
+export type TaskKind = "keyword_search" | "topic_name" | "note" | "author" | "comments";
 export type EventOperation = "search" | "read_note" | "list_comments" | "user_info" | "user_notes";
 export type EventStatus = "ok" | "empty" | "error" | "captcha" | "rate_limited" | "skipped";
 

@@ -1,5 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
-import type { CollectRequest, TaskKind } from "../collect/collector.js";
+import {
+  SAFE_COMMENT_PAGES,
+  SAFE_MAX_NOTES,
+  SAFE_PACE_MS,
+  SAFE_PAGE_LIMIT,
+  type CollectRequest,
+  type TaskKind,
+} from "../collect/collector.js";
 
 export const MAX_BODY_BYTES = 8192;
 
@@ -67,15 +74,15 @@ function parseFields(fields: URLSearchParams): SubmitDecision {
     chosen = target;
   }
 
-  const pageLimit = optionalInt(fields, "pages", 1);
-  if (pageLimit === "bad") return reject(400, "页数必须是大于等于 1 的整数。");
-  const maxNotes = optionalInt(fields, "max_notes", 1);
-  if (maxNotes === "bad") return reject(400, "最多笔记必须是大于等于 1 的整数。");
-  const paceMs = optionalInt(fields, "pace_ms", 0);
-  if (paceMs === "bad") return reject(400, "间隔必须是大于等于 0 的整数。");
+  const pageLimit = optionalInt(fields, "pages", SAFE_PAGE_LIMIT.min, SAFE_PAGE_LIMIT.max);
+  if (pageLimit === "bad") return reject(400, rangeMessage("页数", SAFE_PAGE_LIMIT));
+  const maxNotes = optionalInt(fields, "max_notes", SAFE_MAX_NOTES.min, SAFE_MAX_NOTES.max);
+  if (maxNotes === "bad") return reject(400, rangeMessage("最多笔记", SAFE_MAX_NOTES));
+  const paceMs = optionalInt(fields, "pace_ms", SAFE_PACE_MS.min, SAFE_PACE_MS.max);
+  if (paceMs === "bad") return reject(400, rangeMessage("间隔", SAFE_PACE_MS));
   const comments = filled(fields.get("comments"));
-  const commentPages = comments ? optionalInt(fields, "comment_pages", 1) : undefined;
-  if (commentPages === "bad") return reject(400, "评论页数必须是大于等于 1 的整数。");
+  const commentPages = comments ? optionalInt(fields, "comment_pages", SAFE_COMMENT_PAGES.min, SAFE_COMMENT_PAGES.max) : undefined;
+  if (commentPages === "bad") return reject(400, rangeMessage("评论页数", SAFE_COMMENT_PAGES));
 
   const request: CollectRequest = { kind, target: chosen, comments };
   if (pageLimit !== undefined) request.pageLimit = pageLimit;
@@ -85,13 +92,17 @@ function parseFields(fields: URLSearchParams): SubmitDecision {
   return { ok: true, request };
 }
 
-function optionalInt(fields: URLSearchParams, name: string, min: number): number | undefined | "bad" {
+function optionalInt(fields: URLSearchParams, name: string, min: number, max: number): number | undefined | "bad" {
   const raw = fields.get(name);
   if (raw == null || raw.trim() === "") return undefined;
   if (!/^\d+$/.test(raw.trim())) return "bad";
   const value = Number(raw.trim());
-  if (!Number.isSafeInteger(value) || value < min) return "bad";
+  if (!Number.isSafeInteger(value) || value < min || value > max) return "bad";
   return value;
+}
+
+function rangeMessage(label: string, bound: { min: number; max: number }): string {
+  return `${label}请填 ${bound.min} 到 ${bound.max} 的整数。`;
 }
 
 function filled(value: string | null): boolean {

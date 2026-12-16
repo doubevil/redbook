@@ -124,11 +124,11 @@ export async function saveComment(
     draft: CommentDraft;
     collectedAt: string;
   }
-): Promise<void> {
+): Promise<{ id: number; created: boolean }> {
   if (args.draft.commentId.length > 64) {
     throw new Error("comment_id is longer than 64 characters");
   }
-  await withTx(conn, async () => {
+  return withTx(conn, async () => {
     const authorPk = await upsertAuthor(conn, {
       platform: args.platform,
       userId: args.draft.authorUserId,
@@ -143,14 +143,15 @@ export async function saveComment(
     );
     const existing = rows[0];
     if (!existing) {
-      await conn.query(
+      const [inserted] = await conn.query<ResultSetHeader>(
         `INSERT INTO comments
-          (platform, comment_id, note_id, author_id, content, commented_at, like_count, content_hash, raw_json, first_seen_at, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (platform, comment_id, note_id, parent_platform_comment_id, author_id, content, commented_at, like_count, content_hash, raw_json, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           args.platform,
           args.draft.commentId,
           args.notePk,
+          args.draft.parentCommentId,
           authorPk,
           args.draft.content,
           args.draft.commentedAt,
@@ -161,19 +162,21 @@ export async function saveComment(
           args.collectedAt,
         ]
       );
-      return;
+      return { id: inserted.insertId, created: true };
     }
 
     const content = args.draft.content.trim() ? args.draft.content : String(existing.content ?? "");
     await conn.query(
       `UPDATE comments
        SET author_id = ?, content = ?, commented_at = COALESCE(?, commented_at),
+           parent_platform_comment_id = COALESCE(?, parent_platform_comment_id),
            like_count = COALESCE(?, like_count), content_hash = ?, raw_json = ?, last_seen_at = ?
        WHERE id = ?`,
       [
         authorPk ?? existing.author_id ?? null,
         content,
         args.draft.commentedAt,
+        args.draft.parentCommentId,
         args.draft.likeCount,
         contentHash([content]),
         args.draft.rawJson && args.draft.rawJson !== "{}" ? args.draft.rawJson : existing.raw_json,
@@ -181,6 +184,7 @@ export async function saveComment(
         existing.id,
       ]
     );
+    return { id: Number(existing.id), created: false };
   });
 }
 

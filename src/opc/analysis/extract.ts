@@ -1,4 +1,5 @@
 import type { Connection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
+import { reconcileCandidates } from "./candidates.js";
 import type { ModelProvider } from "./provider.js";
 import { quoteMatches } from "./rules.js";
 
@@ -86,7 +87,8 @@ export type ReviewAction = "confirm" | "reject" | "edit";
 export function systemPrompt(): string {
   return [
     `只根据给定正文作答，并且只输出一个 JSON 对象（${EXTRACTION_SCHEMA_NAME}）。`,
-    "无法确定的键返回 null。不要用空字符串。",
+    "无法确定的键返回 null。不要用空字符串。没有证据就不要补全用户、场景或做法。",
+    "problem 保持中立，不要在抽取阶段指定产品形态，除非原文自己说了。",
     "quote 必须从输入正文逐字复制，并且是其中一段连续原文。",
     "笔记的 speaker_role 是 author_voice，评论的 speaker_role 是 commenter。",
     "不得把作者的说法写成评论者证据。",
@@ -194,6 +196,57 @@ export interface PlanOptions {
  * the caller named. Identical text already extracted for this model and prompt version is skipped.
  * Note bodies are not included unless that note was named.
  */
+export interface AiQueueItem {
+  text: string;
+  notePk?: number;
+  href?: string;
+  sourceLabel?: string;
+}
+
+export interface AiResultItem {
+  id: number;
+  status: string;
+  problem: string | null;
+  quote: string | null;
+  notePk?: number | null;
+  href?: string;
+  sourceLabel?: string;
+}
+
+/** What the research page shows before and after a model pass. */
+export interface AiResearchView {
+  pending: AiQueueItem[];
+  skipped: number;
+  results: AiResultItem[];
+}
+
+export async function loadAiResearchView(
+  conn: Connection,
+  model: string,
+  promptVersion: string
+): Promise<AiResearchView> {
+  const plan = await planAiExtract(conn, { noteIds: [], limit: 100, model, promptVersion });
+  const [rows] = await conn.query<Array<RowDataPacket & AiResultItem & { note_pk: number | null }>>(
+    `SELECT e.id, e.status, e.problem, e.quote, e.note_pk
+     FROM extractions e
+     INNER JOIN analysis_runs r ON r.id = e.run_id
+     WHERE e.origin = 'ai' AND r.model = ? AND r.prompt_version = ?
+     ORDER BY e.id`,
+    [model, promptVersion]
+  );
+  return {
+    pending: plan.items.map((item) => ({ text: item.text, notePk: item.notePk })),
+    skipped: plan.skipped,
+    results: rows.map((row) => ({
+      id: row.id,
+      status: row.status,
+      problem: row.problem,
+      quote: row.quote,
+      notePk: row.note_pk,
+    })),
+  };
+}
+
 export async function planAiExtract(conn: Connection, options: PlanOptions): Promise<AnalyzePlan> {
   const noteIds = [...new Set(options.noteIds.map((id) => id.trim()).filter((id) => id.length > 0))];
   const [comments] = await conn.query<CommentCandidateRow[]>(
@@ -255,27 +308,35 @@ export async function runAiExtract(
 
   try {
     const system = systemPrompt();
-    for (const item of plan.items) {
+    for (let index = 0; index < plan.items.length; index += 1) {
+      const item = plan.items[index]!;
+      const place = `${index + 1}/${plan.items.length}`;
+      console.error(`模型抽取 ${place} 正在请求 ${provider.model}`);
       let raw: string;
       try {
         raw = await provider.completeJson({ system, user: userPrompt(item), schemaName: EXTRACTION_SCHEMA_NAME });
       } catch (err) {
         rejected += 1;
-        reasons.push(safeRequestReason(err));
+        const reason = safeRequestReason(err);
+        reasons.push(reason);
+        console.error(`模型抽取 ${place} 失败：${reason}`);
         continue;
       }
       const parsed = parseModelExtraction(raw, item);
       if (!parsed.ok) {
         rejected += 1;
         reasons.push(parsed.reason);
+        console.error(`模型抽取 ${place} 未采用：${parsed.reason}`);
         continue;
       }
       await insertExtraction(conn, runId, item, parsed.value, raw, now());
       inserted += 1;
+      console.error(`模型抽取 ${place} 已写入`);
     }
 
     const status = rejected > 0 ? "partial" : "succeeded";
     await finishRun(conn, runId, status, inserted, rejectionMessage(rejected, reasons), now());
+    await reconcileCandidates(conn, now);
     return { runId, status, inserted, skipped: plan.skipped, rejected };
   } catch (err) {
     await finishRun(conn, runId, "failed", inserted, err instanceof Error ? err.message : String(err), now()).catch(

@@ -47,6 +47,21 @@ export function buildWebUrl(
 }
 
 /**
+ * Keep only the note-access query on an already validated http(s) URL.
+ * A bare explore link is replaced by Xiaohongshu with an app QR page.
+ */
+export function openableWebUrl(value: string): string {
+  const url = new URL(value);
+  const token = url.searchParams.get("xsec_token");
+  const source = url.searchParams.get("xsec_source");
+  url.search = "";
+  url.hash = "";
+  if (token) url.searchParams.set("xsec_token", token);
+  if (source) url.searchParams.set("xsec_source", source);
+  return url.toString();
+}
+
+/**
  * Recursively walk a response and add `webUrl` to any object that looks like a
  * note (has a note id plus an `xsec_token`). Mutates in place and returns the
  * same object for chaining. Idempotent — won't overwrite an existing `webUrl`.

@@ -28,7 +28,23 @@ describe("mapComment", () => {
     assert.equal(plain.draft.commentedAt, "2024-01-02T03:04:05.000Z");
   });
 
-  test("does not invent a comment when the id is missing", () => {
+  test("keeps a reply parent and does not treat a missing id as a comment", () => {
+    const reply = mapComment(
+      {
+        id: "c-reply",
+        content: "回复",
+        sub_comment_count: 2,
+        sub_comments: [{ id: "c-nested", content: "再回" }],
+        target_comment: { id: "c-root" },
+      },
+      "c-fallback"
+    );
+    assert.equal(reply.ok, true);
+    if (!reply.ok) return;
+    assert.equal(reply.draft.parentCommentId, "c-root");
+    assert.equal(reply.draft.subCommentCount, 2);
+    assert.equal(reply.draft.subComments.length, 1);
+
     const mapped = mapComment({ content: "没有 id", like_count: "3" });
     assert.equal(mapped.ok, false);
     if (mapped.ok) return;

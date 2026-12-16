@@ -11,7 +11,8 @@ import type { NoteStat, StatsReport } from "../../src/opc/analysis/stats.js";
 import { contentHash } from "../../src/opc/collect/hash.js";
 import { openDatabase } from "../../src/opc/db/connection.js";
 import { registerOpcCommands } from "../../src/opc/register.js";
-import { publicWebUrl, renderNotePage, renderOpportunityPage, renderOverview, safeUrl, scrubUrls } from "../../src/opc/ui/pages.js";
+import { publicWebUrl, renderNotePage, renderOpportunityPage, renderOverview, renderSearchForm, safeUrl, scrubUrls } from "../../src/opc/ui/pages.js";
+import { heatText, labelBatchStatus, labelOperation } from "../../src/opc/ui/research-labels.js";
 import { startUiServer } from "../../src/opc/ui/server.js";
 import { configureTestEnv, resetTestDatabase } from "./helpers.js";
 
@@ -34,10 +35,18 @@ describe("research pages", () => {
       "/explore/note-b"
     );
     assert.equal(
-      publicWebUrl("https://www.xiaohongshu.com/explore/note-b?xsec_token=SECRET"),
-      "https://www.xiaohongshu.com/explore/note-b"
+      publicWebUrl("https://www.xiaohongshu.com/explore/note-b?xsec_token=SECRET&xsec_source=pc_search&other=drop"),
+      "https://www.xiaohongshu.com/explore/note-b?xsec_token=SECRET&xsec_source=pc_search"
     );
     assert.equal(publicWebUrl("javascript:alert(1)"), null);
+    const form = renderSearchForm("token");
+    assert.match(form, /value="1"/);
+    assert.match(form, /value="15"/);
+    assert.match(form, /value="20000"/);
+    assert.match(form, /可填 1–3/);
+    assert.match(form, /可填 10000–120000/);
+    assert.match(form, /name="comments"[^>]*checked/);
+    assert.match(form, /短于 10 秒容易出现验证/);
     const html = renderOverview(sampleReport(), [
       { noteId: "note-hot", title: "<script>alert(1)</script>", body: null, webUrl: "javascript:alert(1)" },
     ]);
@@ -86,14 +95,19 @@ describe("research pages", () => {
       },
     });
     const opc = program.commands.find((command) => command.name() === "opc");
-    const ui = opc?.commands.find((command) => command.name() === "ui");
-    assert.ok(ui);
-    const help = ui.helpInformation();
+    const collectUi = opc?.commands.find((command) => command.name() === "collect-ui");
+    const researchUi = opc?.commands.find((command) => command.name() === "research-ui");
+    assert.ok(collectUi);
+    assert.ok(researchUi);
+    const help = collectUi.helpInformation();
     assert.match(help, /--cookie-source/);
     assert.match(help, /--chrome-profile/);
     assert.match(help, /--platform/);
     assert.match(help, /--global/);
     assert.equal(help.includes("--cookie-string"), false);
+    const researchHelp = researchUi.helpInformation();
+    assert.equal(researchHelp.includes("--cookie-source"), false);
+    assert.equal(researchHelp.includes("--cookie-string"), false);
     for (const file of ["pages.ts", "read.ts", "server.ts"]) {
       const source = readFileSync(join(process.cwd(), "src/opc/ui", file), "utf8");
       assert.equal(source.includes("xsec_token"), false, file);
@@ -106,10 +120,10 @@ describe("research pages", () => {
   });
 
   test("a bad port is rejected before the server starts", async () => {
-    const zero = await invoke(["opc", "ui", "--port", "0"]);
+    const zero = await invoke(["opc", "collect-ui", "--port", "0"]);
     assert.equal(zero.code, 1);
     assert.match(zero.stderr, /--port/);
-    const huge = await invoke(["opc", "ui", "--port", "70000"]);
+    const huge = await invoke(["opc", "research-ui", "--port", "70000"]);
     assert.equal(huge.code, 1);
     assert.match(huge.stderr, /65535/);
     assert.equal(zero.stderr.includes("ui must not open a client"), false);
@@ -133,44 +147,66 @@ describe("local server", { concurrency: 1 }, () => {
       assert.equal(home.status, 200);
       const policy = home.headers.get("content-security-policy") ?? "";
       assert.match(policy, /default-src 'none'/);
-      assert.match(policy, /form-action 'none'/);
+      assert.match(policy, /script-src 'self'/);
+      assert.match(policy, /form-action 'self'/);
+      assert.equal(policy.includes("https:"), false);
       assert.equal(home.headers.get("referrer-policy"), "same-origin");
       const homeHtml = await home.text();
-      assert.match(homeHtml, /本机只读/);
-      assert.match(homeHtml, /未知/);
-      assert.match(homeHtml, /评论证据 1/);
-      assert.equal(homeHtml.includes("<script>"), false);
+      assert.match(homeHtml, /<script src="\/assets\/research\.js"><\/script>/);
+      assert.equal(homeHtml.split("<script").length, 2);
       assert.equal(homeHtml.includes(TOKEN), false);
       assert.equal(homeHtml.includes(RAW), false);
+      assert.equal(homeHtml.includes("出租屋有味道"), false);
+      const bundle = await (await fetch(`${ui.url}assets/research.js`)).text();
+      assert.match(bundle, /本机只读/);
+      assert.match(bundle, /未知/);
+      assert.match(bundle, /评论证据/);
+
+      const overviewResponse = await fetch(`${ui.url}api/overview`);
+      assert.match(overviewResponse.headers.get("content-type") ?? "", /application\/json/);
+      const overview = await overviewResponse.json() as {
+        notes: Array<{ heat: { liked: number | null } }>;
+        demands: Array<{ commentEvidence: number }>;
+      };
+      assert.equal(overview.notes[0]?.heat.liked, null);
+      assert.equal(heatText(overview.notes[0]?.heat.liked), "未知");
+      assert.ok(overview.demands.some((demand) => demand.commentEvidence >= 1));
+      assert.equal(JSON.stringify(overview).includes(TOKEN), false);
+      assert.equal(JSON.stringify(overview).includes(RAW), false);
 
       const demand = await fetch(`${ui.url}demands/1`);
       assert.equal(demand.status, 200);
-      const demandHtml = await demand.text();
-      assert.match(demandHtml, /这个检测多少钱/);
-      assert.match(demandHtml, /https:\/\/www\.xiaohongshu\.com\/explore\/note-a/);
-      assert.equal(demandHtml.includes(TOKEN), false);
+      const demandJson = await (await fetch(`${ui.url}api/demands/1`)).json() as { evidence: unknown };
+      const demandText = JSON.stringify(demandJson);
+      assert.match(demandText, /这个检测多少钱/);
+      assert.match(demandText, /https:\/\/www\.xiaohongshu\.com\/explore\/note-a/);
+      assert.equal(demandText.includes(TOKEN), false);
 
       const note = await fetch(`${ui.url}notes/note-a`);
       assert.equal(note.status, 200);
-      const noteHtml = await note.text();
-      assert.match(noteHtml, /出租屋有味道/);
-      assert.match(noteHtml, /未知/);
-      assert.match(noteHtml, /打开笔记页面/);
-      assert.equal(noteHtml.includes(TOKEN), false);
-      assert.equal(noteHtml.includes(RAW), false);
+      const noteJson = await (await fetch(`${ui.url}api/notes/note-a`)).json() as {
+        body: string;
+        webUrl: string;
+        stat: { heat: { liked: number | null } };
+      };
+      assert.match(noteJson.body, /出租屋有味道/);
+      assert.equal(noteJson.stat.heat.liked, null);
+      assert.match(noteJson.webUrl, /https:\/\/www\.xiaohongshu\.com\/explore\/note-a/);
+      assert.equal(JSON.stringify(noteJson).includes(TOKEN), false);
+      assert.equal(JSON.stringify(noteJson).includes(RAW), false);
 
       const list = await fetch(`${ui.url}opportunities`);
       assert.equal(list.status, 200);
-      const listHtml = await list.text();
-      assert.match(listHtml, /材料不足/);
-      assert.equal(listHtml.includes("平均"), false);
+      const listJson = await (await fetch(`${ui.url}api/opportunities`)).json() as { items: Array<{ summaryText: string }> };
+      assert.match(JSON.stringify(listJson), /材料不足/);
+      assert.equal(JSON.stringify(listJson).includes("平均"), false);
 
       const opportunity = await fetch(`${ui.url}opportunities/1`);
       assert.equal(opportunity.status, 200);
-      const opportunityHtml = await opportunity.text();
-      assert.match(opportunityHtml, /需求真实性/);
-      assert.match(opportunityHtml, /材料不足/);
-      assert.equal(opportunityHtml.includes("平均"), false);
+      const opportunityJson = await (await fetch(`${ui.url}api/opportunities/1`)).json() as { summaryText: string; view: { dimensions: Array<{ label: string }> } };
+      assert.ok(opportunityJson.view.dimensions.some((dimension) => dimension.label === "需求真实性"));
+      assert.match(opportunityJson.summaryText, /材料不足/);
+      assert.equal(opportunityJson.summaryText.includes("平均"), false);
 
       const missing = await fetch(`${ui.url}missing`);
       assert.equal(missing.status, 404);
@@ -193,43 +229,59 @@ describe("local server", { concurrency: 1 }, () => {
       ui = await startUiServer(0, openDatabase);
       const list = await fetch(`${ui.url}searches`);
       assert.equal(list.status, 200);
-      assert.match(list.headers.get("content-security-policy") ?? "", /form-action 'none'/);
+      assert.match(list.headers.get("content-security-policy") ?? "", /script-src 'self'/);
       const listHtml = await list.text();
-      assert.match(listHtml, /进行中/);
-      assert.match(listHtml, /已停止/);
-      assert.match(listHtml, /需要验证/);
-      assert.match(listHtml, /甲醛/);
       assert.equal(listHtml.includes(TOKEN), false);
       assert.equal(listHtml.includes(RAW), false);
+      const listJson = await (await fetch(`${ui.url}api/searches`)).json() as {
+        items: Array<{ status: string; target: string; stopReason: string | null }>;
+      };
+      assert.ok(listJson.items.some((item) => item.status === "running" && item.target === "甲醛"));
+      assert.equal(labelBatchStatus("running"), "进行中");
+      assert.equal(labelBatchStatus("stopped"), "已停止");
+      assert.equal(labelOperation("search"), "搜索");
+      assert.equal(labelOperation("read_note"), "读笔记");
+      assert.ok(listJson.items.some((item) => item.status === "stopped" && item.stopReason === "需要验证"));
+      assert.equal(JSON.stringify(listJson).includes(TOKEN), false);
+      assert.equal(JSON.stringify(listJson).includes(RAW), false);
 
       const running = await fetch(`${ui.url}searches/${ids.runningId}`);
       assert.equal(running.status, 200);
-      const runningHtml = await running.text();
-      assert.match(runningHtml, /http-equiv="refresh" content="3"/);
-      assert.match(runningHtml, /本机/);
-      assert.equal(runningHtml.includes("本机只读"), false);
-      const timeline = runningHtml.slice(runningHtml.indexOf("<h2>事件</h2>"));
-      assert.ok(timeline.indexOf("搜索") < timeline.indexOf("读笔记"));
-      assert.match(timeline, /\/explore\/note-b/);
-      assert.match(runningHtml, /&lt;甲醛&gt;/);
-      assert.equal(runningHtml.includes("<甲醛>"), false);
-      assert.match(runningHtml, /href="\/notes\/note-b"/);
-      assert.match(runningHtml, /href="https:\/\/www\.xiaohongshu\.com\/explore\/note-b"/);
-      assert.match(runningHtml, /点赞 4/);
-      assert.match(runningHtml, /未知/);
-      assert.match(runningHtml, /没有网页链接/);
-      assert.equal(runningHtml.includes("77"), false);
-      assert.equal(runningHtml.includes("javascript:"), false);
-      assert.equal(runningHtml.includes(TOKEN), false);
-      assert.equal(runningHtml.includes(RAW), false);
+      const detail = await (await fetch(`${ui.url}api/searches/${ids.runningId}`)).json() as {
+        status: string;
+        events: Array<{ operation: string; requestKey: string | null; errorMessage: string | null }>;
+        notes: Array<{ noteId: string; title: string | null; webUrl: string | null; liked: number | null; collected: number | null }>;
+      };
+      assert.equal(detail.status, "running");
+      const searchAt = detail.events.findIndex((event) => event.operation === "search");
+      const readAt = detail.events.findIndex((event) => event.operation === "read_note");
+      assert.ok(searchAt >= 0 && searchAt < readAt);
+      assert.equal(detail.events[searchAt]?.requestKey, "/explore/note-b");
+      assert.match(detail.events[readAt]?.errorMessage ?? "", /\/explore\/note-b/);
+      const hot = detail.notes.find((note) => note.noteId === "note-b");
+      const bare = detail.notes.find((note) => note.noteId === "note-c");
+      assert.equal(hot?.title, "<甲醛>");
+      assert.equal(hot?.liked, 4);
+      assert.equal(hot?.collected, null);
+      assert.match(hot?.webUrl ?? "", /https:\/\/www\.xiaohongshu\.com\/explore\/note-b\?xsec_token=xsec-TOKEN-VALUE/);
+      assert.equal(bare?.webUrl, null);
+      assert.equal(detail.notes.some((note) => note.liked === 77), false);
+      const withoutUrls = JSON.stringify(detail).replace(/"webUrl":"[^"]*"/g, "");
+      assert.equal(withoutUrls.includes(TOKEN), false);
+      assert.equal(JSON.stringify(detail).includes(RAW), false);
+      assert.equal(JSON.stringify(detail).includes("javascript:"), false);
 
       const stopped = await fetch(`${ui.url}searches/${ids.stoppedId}`);
-      const stoppedHtml = await stopped.text();
-      assert.match(stoppedHtml, /已停止/);
-      assert.match(stoppedHtml, /需要验证/);
-      assert.match(stoppedHtml, /这次没有入库笔记/);
-      assert.equal(stoppedHtml.includes('http-equiv="refresh"'), false);
-      assert.equal(stoppedHtml.includes(TOKEN), false);
+      assert.equal(stopped.status, 200);
+      const stoppedJson = await (await fetch(`${ui.url}api/searches/${ids.stoppedId}`)).json() as {
+        status: string;
+        stopReason: string | null;
+        notes: unknown[];
+      };
+      assert.equal(stoppedJson.status, "stopped");
+      assert.equal(stoppedJson.stopReason, "需要验证");
+      assert.equal(stoppedJson.notes.length, 0);
+      assert.equal(JSON.stringify(stoppedJson).includes(TOKEN), false);
 
       const form = await fetch(`${ui.url}searches/new`);
       assert.equal(form.status, 404);
@@ -243,12 +295,17 @@ describe("local server", { concurrency: 1 }, () => {
 
   test("a search form rejects a bad submission without calling the client", async () => {
     let calls = 0;
-    const ui = await startUiServer(0, openDatabase, {
-      getClient: async () => {
-        calls += 1;
-        throw new Error("client should stay closed");
-      },
-    });
+    const ui = await startUiServer(
+        0,
+        openDatabase,
+        {
+          getClient: async () => {
+            calls += 1;
+            throw new Error("client should stay closed");
+          },
+        },
+        "collect"
+      );
     try {
       const origin = new URL(ui.url).origin;
       const form = await fetch(`${ui.url}searches/new`);
@@ -277,11 +334,16 @@ describe("local server", { concurrency: 1 }, () => {
   });
 
   test("a failed login is reported without the client error and does not stick", async () => {
-    const ui = await startUiServer(0, openDatabase, {
-      getClient: async () => {
-        throw new Error("cookie SESSION-SECRET-VALUE");
+    const ui = await startUiServer(
+      0,
+      openDatabase,
+      {
+        getClient: async () => {
+          throw new Error("cookie SESSION-SECRET-VALUE");
+        },
       },
-    });
+      "collect"
+    );
     try {
       const origin = new URL(ui.url).origin;
       const token = formToken(await (await fetch(`${ui.url}searches/new`)).text());
@@ -314,22 +376,27 @@ describe("local server", { concurrency: 1 }, () => {
       };
     });
     let finished = Promise.resolve();
-    const ui = await startUiServer(0, openDatabase, {
-      getClient: async () => {
-        clients += 1;
-        return idleClient(async () => {
-          searches += 1;
-          await gate;
-          return { items: [] };
-        });
-      },
+    const ui = await startUiServer(
+      0,
+      openDatabase,
+      {
+        getClient: async () => {
+          clients += 1;
+          return idleClient(async () => {
+            searches += 1;
+            await gate;
+            return { items: [] };
+          });
+        },
       runCollect: async (deps, request) => {
         captured = request;
         const pending = runCollect({ ...deps, sleep: async () => { throw new Error("paced"); } }, request);
         finished = pending.then(() => undefined, () => undefined);
         return pending;
       },
-    });
+    },
+      "collect"
+    );
     try {
       const origin = new URL(ui.url).origin;
       const token = formToken(await (await fetch(`${ui.url}searches/new`)).text());

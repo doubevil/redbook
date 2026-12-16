@@ -114,6 +114,157 @@ export function registerOpcCommands(program: Command, deps: OpcDeps): void {
     }
   });
 
+  const noteComments = opc
+    .command("comments")
+    .description("Collect a bounded comment sample for one note already stored by opc collect");
+
+  noteComments
+    .command("status")
+    .description("Show the comment collection state for one stored note")
+    .requiredOption("--note <id>", "Platform note id")
+    .action(async (opts: { note?: string }) => {
+      try {
+        const noteId = requiredNote(opts.note);
+        const { openDatabase } = await import("./db/connection.js");
+        const { findStoredNoteById, loadCommentCollection } = await import("./db/comment-repo.js");
+        const { formatCommentStatus } = await import("./collect/comments.js");
+        const conn = await openDatabase();
+        try {
+          const note = await findStoredNoteById(conn, noteId);
+          if (!note) throw new Error(missingNote(noteId));
+          console.log(formatCommentStatus(await loadCommentCollection(conn, note.notePk), noteId));
+        } finally {
+          await conn.end();
+        }
+      } catch (err) {
+        report(explainCommentError(err));
+      }
+    });
+
+  noteComments
+    .command("runs")
+    .description("Show comment collection attempts for one stored note")
+    .requiredOption("--note <id>", "Platform note id")
+    .action(async (opts: { note?: string }) => {
+      try {
+        const noteId = requiredNote(opts.note);
+        const { openDatabase } = await import("./db/connection.js");
+        const { findStoredNoteById, listCommentRuns } = await import("./db/comment-repo.js");
+        const { formatCommentRuns } = await import("./collect/comments.js");
+        const conn = await openDatabase();
+        try {
+          const note = await findStoredNoteById(conn, noteId);
+          if (!note) throw new Error(missingNote(noteId));
+          console.log(formatCommentRuns(await listCommentRuns(conn, note.notePk)));
+        } finally {
+          await conn.end();
+        }
+      } catch (err) {
+        report(explainCommentError(err));
+      }
+    });
+
+  const collectComments = noteComments
+    .command("collect")
+    .description("Collect comments for one stored note. basic is the default and does not expand replies")
+    .requiredOption("--note <id>", "Platform note id already stored by opc collect")
+    .option("--mode <mode>", "basic, extended, or deep", "basic")
+    .option("--limit <n>", "Maximum stored comments for this note in the chosen mode")
+    .option("--reason <reason>", "manual_selection or opportunity_research. basic always records basic_collection")
+    .option("--auto-extend", "If basic finds a demand signal, continue once into extended")
+    .option("--pace-ms <n>", "Wait between comment requests. Default 20000, minimum 10000");
+  addClientOptions(collectComments);
+  collectComments.action(async (opts: CommentCollectOpts) => {
+    try {
+      const noteId = requiredNote(opts.note);
+      const mode = commentMode(opts.mode ?? "basic");
+      const reason = commentReason(mode, opts.reason);
+      const limit = optionalInt("--limit", opts.limit, 1);
+      const paceMs = optionalInt("--pace-ms", opts.paceMs, 10_000);
+      const client = (await deps.getClient(
+        opts.cookieSource ?? "chrome",
+        opts.chromeProfile,
+        opts.cookieString,
+        opts.global ? "rednote" : opts.platform
+      )) as import("./collect/comments.js").CommentPageClient;
+      const { openDatabase } = await import("./db/connection.js");
+      const { findStoredNoteById } = await import("./db/comment-repo.js");
+      const { collectNoteComments, formatCommentStatus } = await import("./collect/comments.js");
+      const { loadCommentCollection } = await import("./db/comment-repo.js");
+      const conn = await openDatabase();
+      try {
+        const note = await findStoredNoteById(conn, noteId);
+        if (!note) throw new Error(missingNote(noteId));
+        const result = await collectNoteComments(
+          {
+            client,
+            conn,
+            ownBatch: true,
+            paceMs: paceMs ?? 20_000,
+            log: (line) => process.stderr.write(`${line}\n`),
+          },
+          {
+            notePk: note.notePk,
+            noteId: note.noteId,
+            xsecToken: note.xsecToken ?? "",
+            mode,
+            reason,
+            maxComments: limit,
+            availableCount: note.availableCount,
+            autoExtend: Boolean(opts.autoExtend),
+          }
+        );
+        console.log(
+          `batch ${result.batchId ?? "-"} ${result.status} new=${result.newCount} collected=${result.collectedCount}`
+        );
+        console.log(formatCommentStatus(await loadCommentCollection(conn, note.notePk), note.noteId));
+      } finally {
+        await conn.end();
+      }
+    } catch (err) {
+      report(explainCommentError(err));
+    }
+  });
+
+  const retryComments = noteComments
+    .command("retry")
+    .description("Retry a failed or interrupted comment collection, at most twice")
+    .requiredOption("--note <id>", "Platform note id")
+    .option("--pace-ms <n>", "Wait between comment requests. Default 20000, minimum 10000");
+  addClientOptions(retryComments);
+  retryComments.action(async (opts: CommentCollectOpts) => {
+    try {
+      const noteId = requiredNote(opts.note);
+      const paceMs = optionalInt("--pace-ms", opts.paceMs, 10_000);
+      const client = (await deps.getClient(
+        opts.cookieSource ?? "chrome",
+        opts.chromeProfile,
+        opts.cookieString,
+        opts.global ? "rednote" : opts.platform
+      )) as import("./collect/comments.js").CommentPageClient;
+      const { openDatabase } = await import("./db/connection.js");
+      const { findStoredNoteById, loadCommentCollection } = await import("./db/comment-repo.js");
+      const { formatCommentStatus, retryCommentCollection } = await import("./collect/comments.js");
+      const conn = await openDatabase();
+      try {
+        const note = await findStoredNoteById(conn, noteId);
+        if (!note) throw new Error(missingNote(noteId));
+        const result = await retryCommentCollection(
+          { client, conn, ownBatch: true, paceMs: paceMs ?? 20_000, log: (line) => process.stderr.write(`${line}\n`) },
+          { notePk: note.notePk, noteId: note.noteId, xsecToken: note.xsecToken ?? "", availableCount: note.availableCount }
+        );
+        console.log(
+          `batch ${result.batchId ?? "-"} ${result.status} new=${result.newCount} collected=${result.collectedCount}`
+        );
+        console.log(formatCommentStatus(await loadCommentCollection(conn, note.notePk), note.noteId));
+      } finally {
+        await conn.end();
+      }
+    } catch (err) {
+      report(explainCommentError(err));
+    }
+  });
+
   opc
     .command("signals")
     .description("Label stored notes and comments with offline demand rules")
@@ -518,37 +669,67 @@ export function registerOpcCommands(program: Command, deps: OpcDeps): void {
 
   opc
     .command("ui")
-    .description("Serve local research and search pages on 127.0.0.1")
+    .description("Replaced by collect-ui and research-ui")
+    .action(() => {
+      report(new Error("opc ui 已分成两个进程：采集用 opc collect-ui，研究用 opc research-ui。"));
+    });
+
+  const collectUi = opc
+    .command("collect-ui")
+    .description("Serve local collection pages on 127.0.0.1")
     .option("--port <n>", "Port. Default 4173")
     .option("--cookie-source <browser>", "Browser to read cookies from (chrome, safari, firefox)", "chrome")
     .option("--chrome-profile <name>", 'Chrome profile directory name (e.g., "Profile 1")')
     .option("--platform <name>", "Force backend: 'xhs' or 'rednote'")
-    .option("--global", "Force the global RedNote backend")
+    .option("--global", "Force the global RedNote backend");
+  collectUi.action(async (opts: UiOpts) => {
+    await serveConsole("collect", opts, deps);
+  });
+
+  opc
+    .command("research-ui")
+    .description("Serve local research pages on 127.0.0.1. Reads stored notes and does not collect.")
+    .option("--port <n>", "Port. Default 4174")
     .action(async (opts: UiOpts) => {
-      try {
-        const port = uiPort(opts.port);
-        const { openDatabase } = await import("./db/connection.js");
-        const { startUiServer } = await import("./ui/server.js");
-        const ui = await startUiServer(port, openDatabase, {
-          getClient: async () =>
-            (await deps.getClient(
-              opts.cookieSource ?? "chrome",
-              opts.chromeProfile,
-              undefined,
-              opts.global ? "rednote" : opts.platform
-            )) as CollectClient,
-        });
-        console.log(ui.url);
-        const stop = () => {
-          void ui.close().finally(() => process.exit(0));
-        };
-        process.on("SIGINT", stop);
-        process.on("SIGTERM", stop);
-        await new Promise(() => undefined);
-      } catch (err) {
-        report(explainUiError(err));
-      }
+      await serveConsole("research", opts, deps);
     });
+}
+
+async function serveConsole(
+  role: "collect" | "research",
+  opts: UiOpts,
+  deps: OpcDeps
+): Promise<void> {
+  try {
+    const port = uiPort(opts.port, role === "collect" ? 4173 : 4174);
+    const { openDatabase } = await import("./db/connection.js");
+    const { startUiServer } = await import("./ui/server.js");
+    const ui = await startUiServer(
+      port,
+      openDatabase,
+      role === "collect"
+        ? {
+            getClient: async () =>
+              (await deps.getClient(
+                opts.cookieSource ?? "chrome",
+                opts.chromeProfile,
+                undefined,
+                opts.global ? "rednote" : opts.platform
+              )) as CollectClient,
+          }
+        : undefined,
+      role
+    );
+    console.log(ui.url);
+    const stop = () => {
+      void ui.close().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+    await new Promise(() => undefined);
+  } catch (err) {
+    report(explainUiError(err));
+  }
 }
 
 interface AnalyzeOpts {
@@ -604,6 +785,20 @@ interface UiOpts {
   global?: boolean;
 }
 
+interface CommentCollectOpts {
+  note?: string;
+  mode?: string;
+  limit?: string;
+  reason?: string;
+  autoExtend?: boolean;
+  paceMs?: string;
+  cookieSource?: string;
+  chromeProfile?: string;
+  cookieString?: string;
+  platform?: string;
+  global?: boolean;
+}
+
 interface CollectOpts {
   keyword?: string;
   note?: string;
@@ -630,6 +825,36 @@ function addClientOptions(cmd: Command): Command {
     .option("--global", "Force the global RedNote backend");
 }
 
+function requiredNote(value: string | undefined): string {
+  const noteId = value?.trim() ?? "";
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(noteId)) throw new Error("--note must be a note id.");
+  return noteId;
+}
+
+function missingNote(noteId: string): string {
+  return `Note ${noteId} is not in the database. Collect it with \`redbook opc collect --note\` first.`;
+}
+
+function commentMode(value: string): "basic" | "extended" | "deep" {
+  if (value === "basic" || value === "extended" || value === "deep") return value;
+  throw new Error("--mode must be basic, extended, or deep.");
+}
+
+function commentReason(
+  mode: "basic" | "extended" | "deep",
+  value: string | undefined
+): "basic_collection" | "demand_signal" | "manual_selection" | "opportunity_research" | "retry" {
+  if (mode === "basic") {
+    if (value != null && value !== "basic_collection") {
+      throw new Error("basic mode records basic_collection. Omit --reason.");
+    }
+    return "basic_collection";
+  }
+  if (value == null || value === "manual_selection") return "manual_selection";
+  if (value === "opportunity_research") return "opportunity_research";
+  throw new Error("--reason must be manual_selection or opportunity_research.");
+}
+
 function oneTarget(opts: CollectOpts): { kind: "keyword_search" | "topic_name" | "note" | "author"; target: string } {
   const pairs: Array<["keyword_search" | "topic_name" | "note" | "author", string | undefined]> = [
     ["keyword_search", opts.keyword],
@@ -654,6 +879,10 @@ function optionalInt(flag: string, value: string | undefined, min: number): numb
 
 function explainCollectError(err: unknown): unknown {
   return explainMissingDatabase(err, "collect");
+}
+
+function explainCommentError(err: unknown): unknown {
+  return explainMissingDatabase(err, "comments");
 }
 
 function explainSignalsError(err: unknown): unknown {
@@ -695,8 +924,8 @@ function explainUiError(err: unknown): unknown {
   return explainMissingDatabase(err, "ui");
 }
 
-function uiPort(value: string | undefined): number {
-  const port = optionalInt("--port", value, 1) ?? 4173;
+function uiPort(value: string | undefined, fallback = 4173): number {
+  const port = optionalInt("--port", value, 1) ?? fallback;
   if (port > 65535) throw new Error("--port must be an integer from 1 to 65535.");
   return port;
 }

@@ -47,11 +47,11 @@ describe("schema migration", { concurrency: 1 }, () => {
     await resetTestDatabase();
   });
 
-  test("applies version 1 once and keeps the tables", async () => {
+  test("applies version 3 once and keeps the tables", async () => {
     const config = readMysqlConfig();
     const again = await initDatabase(config);
     assert.equal(again.applied, false);
-    assert.equal(again.version, 1);
+    assert.equal(again.version, 3);
 
     const conn = await openDatabase(config);
     try {
@@ -71,8 +71,65 @@ describe("schema migration", { concurrency: 1 }, () => {
       assert.ok(tables.length >= 15);
       const [notes] = await conn.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM notes");
       assert.equal(Number(notes[0]?.n), 0);
+      const [collections] = await conn.query<RowDataPacket[]>("SELECT COUNT(*) AS n FROM comment_collections");
+      assert.equal(Number(collections[0]?.n), 0);
     } finally {
       await conn.end();
+    }
+  });
+
+  test("upgrades a version 1 database without dropping notes", async () => {
+    const conn = await openDatabase();
+    try {
+      await conn.query(
+        `INSERT INTO notes (platform, note_id, content_hash, raw_json, first_seen_at, last_seen_at)
+         VALUES ('xhs', 'keep-me', 'hash', '{}', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+      );
+      await conn.query("DROP TABLE comment_collection_runs");
+      await conn.query("DROP TABLE comment_collections");
+      const [checks] = await conn.query<RowDataPacket[]>(
+        `SELECT tc.CONSTRAINT_NAME AS name
+         FROM information_schema.TABLE_CONSTRAINTS tc
+         JOIN information_schema.CHECK_CONSTRAINTS cc
+           ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+         WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.TABLE_NAME = 'collect_tasks' AND tc.CONSTRAINT_TYPE = 'CHECK'
+           AND cc.CHECK_CLAUSE LIKE '%keyword_search%'`
+      );
+      for (const check of checks) {
+        await conn.query(`ALTER TABLE collect_tasks DROP CHECK \`${String(check.name)}\``);
+      }
+      await conn.query(
+        `ALTER TABLE collect_tasks ADD CONSTRAINT collect_tasks_kind_chk
+         CHECK (kind IN ('keyword_search', 'topic_name', 'note', 'author'))`
+      );
+      await conn.query("DELETE FROM schema_migrations");
+      await conn.query(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00.000Z')"
+      );
+    } finally {
+      await conn.end();
+    }
+
+    const upgraded = await initDatabase();
+    assert.equal(upgraded.applied, true);
+    assert.equal(upgraded.version, 3);
+    const check = await openDatabase();
+    try {
+      const [notes] = await check.query<RowDataPacket[]>("SELECT note_id FROM notes WHERE note_id = 'keep-me'");
+      assert.equal(notes[0]?.note_id, "keep-me");
+      const [versions] = await check.query<RowDataPacket[]>("SELECT MAX(version) AS version FROM schema_migrations");
+      assert.equal(Number(versions[0]?.version), 3);
+      const [batch] = await check.query<ResultSetHeader>(
+        `INSERT INTO collect_batches (status, pace_ms, max_notes, comment_pages, started_at, created_at)
+         VALUES ('succeeded', 20000, 1, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+      );
+      await check.query(
+        `INSERT INTO collect_tasks (batch_id, kind, page_limit, status, created_at)
+         VALUES (?, 'comments', 1, 'succeeded', '2026-01-01T00:00:00.000Z')`,
+        [batch.insertId]
+      );
+    } finally {
+      await check.end();
     }
   });
 

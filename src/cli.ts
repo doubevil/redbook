@@ -60,6 +60,7 @@ import {
 import { extractTemplate, formatTemplate } from "./lib/template.js";
 import { buildHealthReport, type NoteDiagnostics } from "./lib/health.js";
 import { buildWebUrl, enrichWithWebUrl, parseNoteUrl } from "./lib/url.js";
+import { loadLocalEnv } from "./lib/env-file.js";
 import { registerOpcCommands } from "./opc/register.js";
 
 const nodeMajor = Number(process.versions.node.split(".")[0]);
@@ -71,6 +72,7 @@ if (!Number.isInteger(nodeMajor) || nodeMajor < 22) {
 }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+loadLocalEnv(join(__dirname, ".."));
 const pkg = JSON.parse(readFileSync(join(__dirname, "..", "package.json"), "utf-8"));
 const REDBOOK_DIR = join(homedir(), ".redbook");
 const DEFAULT_COOKIE_FILE = join(REDBOOK_DIR, "cookies.json");

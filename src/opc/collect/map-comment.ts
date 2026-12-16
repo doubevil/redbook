@@ -8,6 +8,9 @@ export interface CommentDraft {
   authorUserId: string | null;
   authorNickname: string | null;
   commentedAt: string | null;
+  parentCommentId: string | null;
+  subCommentCount: number | null;
+  subComments: unknown[];
   contentHash: string;
   rawJson: string;
 }
@@ -16,7 +19,7 @@ export type MapCommentResult =
   | { ok: true; draft: CommentDraft }
   | { ok: false; missing: string[]; rawJson: string };
 
-export function mapComment(input: unknown): MapCommentResult {
+export function mapComment(input: unknown, parentCommentId: string | null = null): MapCommentResult {
   const rawJson = stringifyRaw(input);
   const row = asRecord(input);
   if (!row) return { ok: false, missing: ["comment_id"], rawJson };
@@ -26,6 +29,7 @@ export function mapComment(input: unknown): MapCommentResult {
 
   const content = row.content == null ? "" : String(row.content);
   const user = asRecord(row.user_info);
+  const target = asRecord(row.target_comment);
   return {
     ok: true,
     draft: {
@@ -35,6 +39,9 @@ export function mapComment(input: unknown): MapCommentResult {
       authorUserId: pickString(user, ["user_id", "userId"]),
       authorNickname: pickString(user, ["nickname", "nick_name", "nickName"]),
       commentedAt: parsePlatformTime(row.create_time ?? row.createTime),
+      parentCommentId: pickString(row, ["parent_comment_id"]) ?? pickString(target, ["id", "comment_id"]) ?? parentCommentId,
+      subCommentCount: toCount(row.sub_comment_count),
+      subComments: Array.isArray(row.sub_comments) ? row.sub_comments : [],
       contentHash: contentHash([content]),
       rawJson,
     },

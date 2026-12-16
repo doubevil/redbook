@@ -38,7 +38,7 @@ CREATE TABLE collect_tasks (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   batch_id INT NOT NULL,
   kind VARCHAR(32) NOT NULL
-    CHECK (kind IN ('keyword_search', 'topic_name', 'note', 'author')),
+    CHECK (kind IN ('keyword_search', 'topic_name', 'note', 'author', 'comments')),
   keyword_id INT,
   topic_id INT,
   target_url TEXT,
@@ -149,6 +149,61 @@ CREATE TABLE comments (
   CONSTRAINT fk_comments_author FOREIGN KEY (author_id) REFERENCES authors (id)
 );
 
+CREATE TABLE comment_collections (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  note_id INT NOT NULL,
+  collection_mode VARCHAR(16) NOT NULL
+    CHECK (collection_mode IN ('basic', 'extended', 'deep')),
+  collection_status VARCHAR(16) NOT NULL
+    CHECK (collection_status IN ('not_started', 'partial', 'completed', 'failed', 'interrupted')),
+  collected_count INTEGER NOT NULL DEFAULT 0,
+  available_count INTEGER,
+  collection_reason VARCHAR(32) NOT NULL
+    CHECK (collection_reason IN ('basic_collection', 'demand_signal', 'manual_selection', 'opportunity_research', 'retry')),
+  last_collection_at VARCHAR(32),
+  last_cursor TEXT,
+  has_more TINYINT CHECK (has_more IS NULL OR has_more IN (0, 1)),
+  error_message TEXT,
+  rule_version VARCHAR(64) NOT NULL,
+  suggest_extended TINYINT NOT NULL DEFAULT 0 CHECK (suggest_extended IN (0, 1)),
+  suggest_reason TEXT,
+  retry_count INTEGER NOT NULL DEFAULT 0,
+  created_at VARCHAR(32) NOT NULL,
+  updated_at VARCHAR(32) NOT NULL,
+  UNIQUE (note_id),
+  CONSTRAINT fk_comment_collections_note FOREIGN KEY (note_id) REFERENCES notes (id)
+);
+
+CREATE TABLE comment_collection_runs (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  note_id INT NOT NULL,
+  batch_id INT,
+  task_id INT,
+  collection_mode VARCHAR(16) NOT NULL
+    CHECK (collection_mode IN ('basic', 'extended', 'deep')),
+  collection_reason VARCHAR(32) NOT NULL
+    CHECK (collection_reason IN ('basic_collection', 'demand_signal', 'manual_selection', 'opportunity_research', 'retry')),
+  collection_status VARCHAR(16) NOT NULL
+    CHECK (collection_status IN ('not_started', 'partial', 'completed', 'failed', 'interrupted')),
+  collected_count INTEGER NOT NULL DEFAULT 0,
+  new_count INTEGER NOT NULL DEFAULT 0,
+  available_count INTEGER,
+  pages_fetched INTEGER NOT NULL DEFAULT 0,
+  reply_pages INTEGER NOT NULL DEFAULT 0,
+  elapsed_ms INTEGER,
+  last_cursor TEXT,
+  has_more TINYINT CHECK (has_more IS NULL OR has_more IN (0, 1)),
+  error_message TEXT,
+  rule_version VARCHAR(64) NOT NULL,
+  suggest_extended TINYINT NOT NULL DEFAULT 0 CHECK (suggest_extended IN (0, 1)),
+  suggest_reason TEXT,
+  started_at VARCHAR(32) NOT NULL,
+  finished_at VARCHAR(32),
+  CONSTRAINT fk_comment_collection_runs_note FOREIGN KEY (note_id) REFERENCES notes (id),
+  CONSTRAINT fk_comment_collection_runs_batch FOREIGN KEY (batch_id) REFERENCES collect_batches (id),
+  CONSTRAINT fk_comment_collection_runs_task FOREIGN KEY (task_id) REFERENCES collect_tasks (id)
+);
+
 CREATE TABLE analysis_runs (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   kind VARCHAR(32) NOT NULL
@@ -221,6 +276,15 @@ CREATE TABLE demands (
   domain TEXT,
   status VARCHAR(32) NOT NULL CHECK (status IN ('open', 'merged', 'dropped')),
   merged_into_id INT,
+  target_user TEXT,
+  scenario TEXT,
+  problem TEXT,
+  desired_outcome TEXT,
+  current_solution TEXT,
+  solution_gap TEXT,
+  research_status VARCHAR(32) NOT NULL DEFAULT 'pending'
+    CHECK (research_status IN ('pending', 'researching', 'pending_validation', 'validated', 'rejected')),
+  last_researched_at VARCHAR(32),
   created_at VARCHAR(32) NOT NULL,
   updated_at VARCHAR(32) NOT NULL,
   CONSTRAINT fk_demands_merged_into FOREIGN KEY (merged_into_id) REFERENCES demands (id)
@@ -235,6 +299,112 @@ CREATE TABLE demand_evidence (
   UNIQUE (demand_id, extraction_id),
   CONSTRAINT fk_demand_evidence_demand FOREIGN KEY (demand_id) REFERENCES demands (id),
   CONSTRAINT fk_demand_evidence_extraction FOREIGN KEY (extraction_id) REFERENCES extractions (id)
+);
+
+CREATE TABLE demand_signals (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  extraction_id INT NOT NULL,
+  origin VARCHAR(16) NOT NULL CHECK (origin IN ('rule', 'ai')),
+  kind VARCHAR(32) NOT NULL
+    CHECK (kind IN (
+      'pain', 'help', 'solution_search', 'payment', 'purchase_intent', 'seeking_free', 'failure'
+    )),
+  detail VARCHAR(32) CHECK (detail IS NULL OR detail IN ('inquiry', 'intent')),
+  quote TEXT,
+  created_at VARCHAR(32) NOT NULL,
+  signal_key VARCHAR(96)
+    GENERATED ALWAYS AS (
+      CONCAT(extraction_id, ':', kind, ':', IFNULL(detail, ''))
+    ) STORED,
+  UNIQUE KEY demand_signals_key (signal_key),
+  CONSTRAINT fk_demand_signals_extraction FOREIGN KEY (extraction_id) REFERENCES extractions (id)
+);
+
+CREATE TABLE demand_candidates (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  source_kind VARCHAR(16) NOT NULL CHECK (source_kind IN ('note', 'comment')),
+  note_pk INT NOT NULL,
+  comment_pk INT,
+  source_key VARCHAR(80) NOT NULL,
+  evidence_role VARCHAR(16) NOT NULL CHECK (evidence_role IN ('author_voice', 'commenter', 'reply')),
+  author_expression VARCHAR(32)
+    CHECK (author_expression IS NULL OR author_expression IN (
+      'unclassified', 'genuine_problem', 'experience_share', 'marketing', 'promotion'
+    )),
+  target_user TEXT,
+  scenario TEXT,
+  problem TEXT,
+  desired_outcome TEXT,
+  current_solution TEXT,
+  solution_gap TEXT,
+  extraction_confidence VARCHAR(16)
+    CHECK (extraction_confidence IS NULL OR extraction_confidence IN ('low', 'medium', 'high')),
+  ai_problem TEXT,
+  ai_demand_judgment VARCHAR(32)
+    CHECK (ai_demand_judgment IS NULL OR ai_demand_judgment IN ('not_a_demand', 'unconfirmed', 'confirmed', 'rejected')),
+  rule_judgment VARCHAR(32)
+    CHECK (rule_judgment IS NULL OR rule_judgment IN ('not_a_demand', 'unconfirmed', 'none')),
+  strength VARCHAR(16) NOT NULL CHECK (strength IN ('clear', 'possible', 'weak', 'none')),
+  review_status VARCHAR(32) NOT NULL DEFAULT 'pending'
+    CHECK (review_status IN ('pending', 'deferred', 'rejected', 'promoted')),
+  promoted_demand_id INT,
+  created_at VARCHAR(32) NOT NULL,
+  updated_at VARCHAR(32) NOT NULL,
+  UNIQUE KEY demand_candidates_source (source_key),
+  CONSTRAINT fk_demand_candidates_note FOREIGN KEY (note_pk) REFERENCES notes (id),
+  CONSTRAINT fk_demand_candidates_comment FOREIGN KEY (comment_pk) REFERENCES comments (id),
+  CONSTRAINT fk_demand_candidates_demand FOREIGN KEY (promoted_demand_id) REFERENCES demands (id),
+  CHECK (
+    (source_kind = 'note' AND comment_pk IS NULL)
+    OR (source_kind = 'comment' AND comment_pk IS NOT NULL)
+  )
+);
+
+CREATE TABLE candidate_extractions (
+  candidate_id INT NOT NULL,
+  extraction_id INT NOT NULL,
+  judgment_role VARCHAR(16) NOT NULL CHECK (judgment_role IN ('rule', 'ai')),
+  created_at VARCHAR(32) NOT NULL,
+  PRIMARY KEY (candidate_id, extraction_id),
+  CONSTRAINT fk_candidate_extractions_candidate FOREIGN KEY (candidate_id) REFERENCES demand_candidates (id),
+  CONSTRAINT fk_candidate_extractions_extraction FOREIGN KEY (extraction_id) REFERENCES extractions (id)
+);
+
+CREATE TABLE merge_suggestions (
+  id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  run_id INT NOT NULL,
+  recommendation VARCHAR(16) NOT NULL CHECK (recommendation IN ('merge', 'separate')),
+  status VARCHAR(16) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'accepted', 'rejected', 'deferred')),
+  statement TEXT,
+  target_user TEXT,
+  scenario TEXT,
+  desired_outcome TEXT,
+  similarities TEXT,
+  disagreements TEXT,
+  reason TEXT,
+  not_merge_reason TEXT,
+  confidence VARCHAR(16)
+    CHECK (confidence IS NULL OR confidence IN ('low', 'medium', 'high')),
+  accepted_demand_id INT,
+  created_at VARCHAR(32) NOT NULL,
+  updated_at VARCHAR(32) NOT NULL,
+  CONSTRAINT fk_merge_suggestions_run FOREIGN KEY (run_id) REFERENCES analysis_runs (id),
+  CONSTRAINT fk_merge_suggestions_demand FOREIGN KEY (accepted_demand_id) REFERENCES demands (id)
+);
+
+CREATE TABLE merge_suggestion_members (
+  suggestion_id INT NOT NULL,
+  extraction_id INT NOT NULL,
+  created_at VARCHAR(32) NOT NULL,
+  PRIMARY KEY (suggestion_id, extraction_id),
+  CONSTRAINT fk_merge_members_suggestion FOREIGN KEY (suggestion_id) REFERENCES merge_suggestions (id),
+  CONSTRAINT fk_merge_members_extraction FOREIGN KEY (extraction_id) REFERENCES extractions (id)
+);
+
+CREATE TABLE data_migrations (
+  name VARCHAR(64) PRIMARY KEY,
+  applied_at VARCHAR(32) NOT NULL
 );
 
 CREATE TABLE opportunities (
@@ -285,10 +455,13 @@ CREATE TABLE validations (
 CREATE INDEX notes_author ON notes (author_id);
 CREATE INDEX notes_published ON notes (published_at);
 CREATE INDEX comments_note ON comments (note_id);
+CREATE INDEX comment_collection_runs_note ON comment_collection_runs (note_id, started_at);
 CREATE INDEX note_sources_keyword ON note_sources (keyword_id);
 CREATE INDEX note_metrics_note_time ON note_metrics (note_id, collected_at);
 CREATE INDEX extractions_note ON extractions (note_pk, speaker_role, status);
 CREATE INDEX extractions_comment ON extractions (comment_pk);
 CREATE INDEX extractions_hash ON extractions (source_kind, content_hash, origin);
 CREATE INDEX demand_evidence_demand ON demand_evidence (demand_id);
+CREATE INDEX demand_candidates_role ON demand_candidates (evidence_role, strength, review_status);
+CREATE INDEX merge_suggestions_status ON merge_suggestions (status, id);
 CREATE INDEX validations_opportunity ON validations (opportunity_id, happened_at);
